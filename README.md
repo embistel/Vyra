@@ -1,30 +1,33 @@
 # Vyra
 
-**GPU accelerated archiver built on NVIDIA nvCOMP.** Vyra creates 7z and zip archives and .gz / .lz4 files on the GPU (or on all CPU cores) while keeping the output in **standard formats**, so other PCs open them with 7-Zip, Windows Explorer, gzip and friends. The UI follows [LMDB Archiver](https://github.com/embistel/LMDBArchiver) (Qt Widgets), and it integrates with the Explorer context menu like 7-Zip.
+**Fast compression and extraction from the Windows Explorer menu.** Select files or folders, right-click, and Vyra writes a `.7z` or `.zip` next to them; right-click an archive to extract or test it. Compression runs on the GPU (NVIDIA nvCOMP) or on all CPU cores, whichever is faster for the machine and the data, and the output stays in **standard formats** that 7-Zip, Windows Explorer, gzip and friends open on any PC. There are no archive windows and no option dialogs: a progress window appears while a job runs.
 
 [한국어](README.ko.md)
 
-![Main window](docs/images/main-window.png)
+![Progress window](docs/images/progress.png)
 
 ## Features
 
+- **One-click Explorer menu (no admin rights)**:
+  - Files and folders → *Vyra ▸ Compress to .7z / Compress to .zip (opens anywhere)*. The archive is written next to the selection and named after it (`<name>.7z`, or `<name> (2).7z` when that exists); a multi-selection becomes one archive named after its folder.
+  - `.7z`, `.zip`, `.gz`, `.tgz`, `.lz4` → *Vyra Extract ▸ Extract Here / Extract to Folder / Test Archive*.
+  - Nothing to fill in: `.7z` uses Zstd (or LZ4, chosen in the settings window) and `.zip` uses Deflate, both at the fastest level. Vyra only asks when extracted files already exist (replace all / keep existing / cancel), and reports errors.
+  - A menu installed by an older version of the same `Vyra.exe` is updated the next time it runs.
+- **Smart Extract Here**: straight into the folder when the archive has one top-level item, otherwise into a folder named after the archive. *Extract to Folder* always creates `<name>\`.
 - **GPU and CPU engines**: nvCOMP 5.3 on the GPU and zlib-ng / LZ4 / Zstd on all CPU cores produce the same formats (Deflate, LZ4, Zstd in batches of 64 KiB chunks); *Auto* picks the faster one for the machine and the data. Without a GPU everything runs on the CPU.
 - **Standard output**
   | Created as | Opens in |
   |---|---|
   | `.zip` (Deflate / Store) | Windows Explorer, 7-Zip, any unzip tool |
-  | `.7z` Deflate / Store | **official 7-Zip**, NanaZip, … |
+  | `.7z` Deflate / Store (`vyra-cli`) | **official 7-Zip**, NanaZip, … |
   | `.7z` LZ4 / Zstd | NanaZip, 7-Zip-zstd, official 7-Zip + [codec plugins](https://github.com/mcmilk/7-Zip-zstd/releases) (`Codecs\lz4.dll`, `zstd.dll`) |
-  | `.gz` (gzip, one file each) | 7-Zip, WinRAR, gzip and every Unix tool, Python |
-  | `.lz4` (LZ4 frame, one file each) | the `lz4` tool, 7-Zip-zstd, NanaZip, python-lz4 |
+  | `.gz` (gzip, one file each, `vyra-cli`) | 7-Zip, WinRAR, gzip and every Unix tool, Python |
+  | `.lz4` (LZ4 frame, one file each, `vyra-cli`) | the `lz4` tool, 7-Zip-zstd, NanaZip, python-lz4 |
 
-  > The official 7-Zip has no built-in LZ4/Zstd. When "any PC with 7-Zip" must open the archive, choose **7z + Deflate**, **zip** or **gz** (the compress dialog explains this). The codec plugins add LZ4/Zstd inside `.7z` only; standalone `.lz4` files need 7-Zip-zstd, NanaZip or the `lz4` tool.
+  > The official 7-Zip has no built-in LZ4/Zstd. When "any PC with 7-Zip" must open the archive, use **Compress to .zip**, or `vyra-cli` with `-m deflate` (7z) or `gz` (the settings window notes this too). The codec plugins add LZ4/Zstd inside `.7z` only; standalone `.lz4` files need 7-Zip-zstd, NanaZip or the `lz4` tool.
 - **Extract / test**: Vyra archives plus ordinary 7-Zip archives (LZMA, LZMA2, BCJ, compressed headers), zip files (Deflate, Zstd), any gzip file (several members, `.tgz` → `.tar`) and any LZ4 frame file (linked blocks, block / content checksums). LZ4/Zstd blocks are decoded in parallel on the GPU or CPU. Every CRC and checksum is verified; `.lz4` files written by Vyra carry no checksum (like `lz4 --no-frame-crc`), so testing them checks that they decode to the recorded size.
-- **Explorer integration (no admin rights)**: files/folders → *Vyra ▸ Compress… / Fast compress to .7z (GPU) / Compress to .zip / Compress each file to .gz / Compress each file to .lz4*; `.7z`/`.zip`/`.gz`/`.tgz`/`.lz4` → *Vyra Extract ▸ Open / Extract Here / Extract to Folder / Extract… / Test*. A multi-selection becomes one archive; with gz / lz4 every file gets its own `<file>.gz` / `<file>.lz4` next to it (folders: every file inside), the originals stay. A menu installed by an older version of the same `Vyra.exe` is updated the next time it runs; after moving Vyra to another folder, refresh it from *Tools ▸ Windows Explorer Integration*.
-- **Smart Extract Here**: straight into the folder when the archive has one top-level item, otherwise into a folder named after the archive.
-- Drag and drop in/out, progress window with speed / ETA / ratio / engine, English and Korean UI, command-line tool `vyra-cli`.
-
-![Compress dialog](docs/images/compress-dialog.png)
+- **No archive browser**: Vyra does not open, browse or edit archives. To look inside one or take out a single file, use Explorer, 7-Zip or NanaZip.
+- Progress window with speed / ETA / ratio / engine, English and Korean UI, command-line tool `vyra-cli` (which also writes per-file `.gz` / `.lz4`).
 
 ## How it works
 
@@ -54,8 +57,8 @@ Method: every tool compresses the same input from the file cache and writes a re
 | Tool / setting | Time | Speed | Archive size | vs 7-Zip fastest |
 |---|---|---|---|---|
 | 7-Zip 26.02 `7z -mx1` (its fastest preset, 32 threads) | 6.81 s | 0.58 GiB/s | 12.2% | 1× |
-| **Vyra `.7z` (default: LZ4)** | **1.31 s** | **3.01 GiB/s** | 27.6% | **5.2×** |
-| Vyra `.7z` Zstd | 1.35 s | 2.92 GiB/s | 18.2% | 5.0× |
+| **Vyra `.7z` LZ4 (`vyra-cli` default)** | **1.31 s** | **3.01 GiB/s** | 27.6% | **5.2×** |
+| Vyra `.7z` Zstd (Explorer menu default) | 1.35 s | 2.92 GiB/s | 18.2% | 5.0× |
 | Vyra `.zip` (Deflate) | 1.48 s | 2.68 GiB/s | 24.4% | 4.6× |
 | Vyra `.7z` LZ4 forced on the GPU (`--gpu`) | 1.76 s | 2.24 GiB/s | 28.9% | 3.9× |
 
@@ -65,8 +68,8 @@ Method: every tool compresses the same input from the file cache and writes a re
 
 - **Which engine does the work?** On this 32-core machine *Auto* picks the CPU path for these codecs: in a fresh process the GPU path first pays ~0.45 s CUDA start-up, and every byte crosses PCIe 3.0 twice. The GPU engine alone sustains 2.4–2.9 GiB/s here (warm, output discarded); it is the faster choice on CPUs with fewer cores, where Auto selects it (with the CPU compressing during CUDA start-up).
 - The speed comes as much from the I/O path as from the codecs: unbuffered archive writes (2.6 GB/s vs 0.85 GB/s through the cache), input read partly memory-mapped and partly copied with high-priority reader threads, CRC32 computed in the same pass as compression, and no teardown at exit.
-- Archives are bigger than 7-Zip's LZMA2 (27.6% / 18.2% vs 12.2%): Vyra trades ratio for speed. Use Zstd for smaller archives at the same speed.
-- Measured with background load from other programs on the same PC; individual rounds varied between 4.7× and 5.6× for the default setting.
+- Archives are bigger than 7-Zip's LZMA2 (27.6% / 18.2% vs 12.2%): Vyra trades ratio for speed. Zstd, the Explorer menu's default, is about a third smaller than LZ4 at the same speed.
+- Measured with background load from other programs on the same PC; individual rounds varied between 4.7× and 5.6× for LZ4.
 
 **gz and lz4, one 4.45 GiB file** (the file above plus 512 MiB of it, so the gzip size field wraps; two runs each, 7-Zip once):
 
@@ -87,17 +90,24 @@ Vyra's gzip is **43–49×** faster than 7-Zip's; 7-Zip's slower Deflate search 
   - To install for all users, run `msiexec /i Vyra-<version>-x64.msi ALLUSERS=1` from an administrator prompt. That installs into Program Files with menus for every user.
   - The menu text follows each user's Windows display language: Korean, otherwise English.
   - The MSI is not code-signed yet, so Windows SmartScreen warns before it runs.
-- **Portable, `Vyra-<version>-win64.zip`**: unzip it anywhere. Add, refresh or remove the Explorer menu from **Tools ▸ Windows Explorer Integration...**.
+- **Portable, `Vyra-<version>-win64.zip`**: unzip it anywhere, run `Vyra.exe` and press **Add to the Explorer menu** (or run `Vyra.exe --install-shell`). The same window refreshes or removes the menu, for example after moving Vyra to another folder.
 - On Windows 11 the menus are under "Show more options".
 
 ## Usage
 
-### GUI
-Run `Vyra.exe`, drop files/folders or press **Compress**. Drop an archive or press **Open** to browse and extract. With the installer, the Explorer menus belong to Windows Installer: the app shows their state but leaves them alone.
+### Explorer
+Right-click files or folders for *Vyra ▸ Compress to .7z / .zip*, or archives for *Vyra Extract*. Short jobs finish without a progress window.
+
+### Settings window
+Running `Vyra.exe` without arguments opens a small settings window: the Explorer menu state (add, refresh or remove it for a portable copy; a menu from the installer belongs to Windows Installer and is only shown), the `.7z` method (Zstd or LZ4), the engine (Automatic / GPU / CPU) and the language. The method and the engine apply to the next job; the language from the next start.
+
+![Settings window](docs/images/settings-window.png)
+
+Files or folders dropped on `Vyra.exe` (or a shortcut to it) are compressed to `.7z`; dropped archives are extracted next to themselves. Scripts can call the menu verbs directly: `Vyra.exe --add-7z | --add-zip | --extract-here | --extract-folder | --test | --add-gz | --add-lz4 <paths>`, `--install-shell`, `--uninstall-shell`.
 
 ### CLI
 ```powershell
-vyra-cli a backup.7z D:\Photos D:\Docs          # 7z + LZ4 (GPU)
+vyra-cli a backup.7z D:\Photos D:\Docs          # 7z + LZ4 (the CLI default)
 vyra-cli a backup.7z D:\Data -m zstd             # 7z + Zstd
 vyra-cli a share.zip D:\Data                     # zip + Deflate (opens everywhere)
 vyra-cli a backup.7z D:\Data -m deflate          # 7z the official 7-Zip opens
@@ -130,10 +140,11 @@ Tests: `vyra_tests` (format × method × CPU / GPU / mixed CPU+GPU × batch-size
 
 ## Roadmap
 
+- **Faster extraction of many-file archives** (no per-file reopen, parallel file writes) and **per-machine Auto calibration**: see [docs/REDESIGN-0.3.md](docs/REDESIGN-0.3.md) and [docs/PERFORMANCE-RESEARCH.md](docs/PERFORMANCE-RESEARCH.md) (Korean)
 - GPU engine: keep the CUDA context and buffers alive between jobs (start-up is the GPU's main handicap in one-shot runs); bigger batches without the page-locking cost
 - **Intel / AMD integrated GPU acceleration**: a Vulkan compute or oneAPI/OpenCL backend behind the `Backend` interface
 - Code signing for the MSI and executables; Windows 11 top-level menu (IExplorerCommand, needs a signed package)
-- GPU-parallel extraction of Vyra Deflate archives and `.gz` files (chunk index), editing archives (add/delete), AES-256 encryption, split volumes
+- GPU-parallel extraction of Vyra Deflate archives and `.gz` files (chunk index), AES-256 encryption, split volumes
 - Optional LZ4 content checksum for `.lz4` (needs a sequential xxHash pass)
 
 ## License

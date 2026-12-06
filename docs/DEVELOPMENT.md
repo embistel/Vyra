@@ -7,7 +7,7 @@
 | `src/core` | Qt를 쓰지 않는 C++17 코어: 백엔드, 압축 파이프라인, zip/7z/gz/lz4 리더·라이터, 스트리밍 디코더 |
 | `src/core/gpubackend.cu` | nvCOMP 배치 백엔드 (Deflate / LZ4 / Zstd, CUDA) |
 | `src/cli` | `vyra-cli` (7-Zip `7z` 명령과 비슷한 a / x / t / l / info / bench, 파일별 gz / lz4) |
-| `src/app` | Qt Widgets GUI, 진행률 창, 압축 대화상자, 다중 선택 수집기 |
+| `src/app` | 탐색기 동사 처리(`app.cpp`), 진행률 창, 설정 창, 설정 값(`settings.cpp`), 다중 선택 수집기. 압축 파일 탐색 창은 없음 |
 | `src/platform` | Windows 탐색기 통합 (HKCU 레지스트리) |
 | `tests` | `core_test.cpp`(왕복 테스트), `interop_test.py`(7-Zip·Python 호환, 엄격한 LZ4 프레임 디코더), `backend_bench.cpp` |
 | `scripts` | 빌드, 패키징, 아이콘 생성, 한국어 번역 채우기 |
@@ -96,15 +96,23 @@ nvCOMP의 청크는 각각 완결된 raw Deflate 스트림입니다. ZIP 항목�
 
 ## 탐색기 통합
 
-`HKCU\Software\Classes` 아래:
+`HKCU\Software\Classes` 아래 (메뉴 구성 3):
 
-- `*\shell\Vyra`, `Directory\shell\Vyra`: `MUIVerb`, `Icon`, `SubCommands=""` + `shell\10compress|20add7z|30addzip|40addgz|50addlz4\command`
-- `SystemFileAssociations\.7z|.zip|.gz|.tgz|.lz4\shell\VyraExtract`: 열기/여기에 풀기/폴더에 풀기/압축 풀기.../테스트
-- `.7z|.zip|.gz|.tgz|.lz4\OpenWithProgids\Vyra.Archive`, `Vyra.Archive`, `Applications\Vyra.exe` ("연결 프로그램" 목록에만 추가, 기본 앱은 바꾸지 않음)
-- 설치 프로그램은 같은 키를 HKMU에 씁니다(아래 "설치 프로그램" 참고). 아래 자동 갱신과 도구 메뉴는 휴대용 사본이 쓴 사용자별 메뉴에만 적용됩니다.
-- `*\shell\Vyra`의 `VyraLayout` 값이 메뉴 구성의 버전입니다(현재 2). 실행한 exe가 등록된 exe와 같고 값이 다르면(이전 버전 설치) 다시 설치합니다. 작업을 맡는 프로세스(GUI, 또는 다중 선택 수집이 끝난 수집자)만 하므로, 다중 선택으로 프로세스가 여러 개 떠도 한 번만 씁니다. 다른 위치의 Vyra(예: 빌드 폴더)는 남의 통합을 바꾸지 않습니다. 동사·형식을 바꾸면 `kLayout`을 올리세요.
+- `*\shell\Vyra`, `Directory\shell\Vyra`: `MUIVerb`, `Icon`, `SubCommands=""` + `shell\10add7z|20addzip\command` (`--add-7z`, `--add-zip`)
+- `SystemFileAssociations\.7z|.zip|.gz|.tgz|.lz4\shell\VyraExtract`: `shell\10here|20folder|30test\command` (`--extract-here`, `--extract-folder`, `--test`)
+- "연결 프로그램" 등록은 없습니다. 구성 1–2가 쓰던 `OpenWithProgids\Vyra.Archive` 값, `Vyra.Archive`, `Applications\Vyra.exe`는 설치·제거 때 지웁니다(`kOwnedKeys`). 파일별 `.gz` / `.lz4` 압축은 메뉴에서 빠졌고 `--add-gz` / `--add-lz4`와 `vyra-cli gz|lz4`로 남았습니다.
+- 설치 프로그램은 같은 키를 HKMU에 씁니다(아래 "설치 프로그램" 참고). 아래 자동 갱신과 설정 창의 메뉴 버튼은 휴대용 사본이 쓴 사용자별 메뉴에만 적용됩니다.
+- `*\shell\Vyra`의 `VyraLayout` 값이 메뉴 구성의 버전입니다(현재 3). 실행한 exe가 등록된 exe(첫 압축 동사의 명령에서 읽음, `registeredExecutable()`)와 같고 값이 다르면(이전 버전 설치) 다시 설치합니다. 작업을 맡는 프로세스(설정 창, 또는 다중 선택 수집이 끝난 수집자)만 하므로, 다중 선택으로 프로세스가 여러 개 떠도 한 번만 씁니다. 다른 위치의 Vyra(예: 빌드 폴더)는 남의 통합을 바꾸지 않습니다. 동사·형식을 바꾸면 `kLayout`을 올리세요.
 
 정적 동사는 선택한 파일마다 프로세스를 하나씩 띄웁니다. `singleinstance.cpp`의 수집기가 첫 프로세스를 수집자로 정하고(QLockFile) 나머지 경로를 QLocalSocket으로 받은 뒤 600 ms 동안 새 요청이 없으면 하나의 작업으로 실행합니다.
+
+`app.cpp`의 동사 처리:
+
+- 동사는 대화상자 없이 `Settings::compressOptions()`(7z는 설정의 Zstd/LZ4, zip·gz는 Deflate, 수준 1, 설정의 엔진)로 압축하고, 출력 이름은 `Settings::archivePathFor()`(`<이름>.7z`, 있으면 `<이름> (2).7z`, 여러 개면 부모 폴더 이름)로 정합니다. 해제는 같은 이름 파일이 있으면 한 번만 묻습니다(`confirmOverwrite`).
+- 구성 1–2 메뉴의 동사는 숨은 옵션으로 받습니다: `--compress` → `--add-7z`, `--extract-dialog` → `--extract-folder`. MSI 메뉴는 새 MSI가 설치될 때까지 예전 동사를 부르기 때문입니다.
+- 동사 없이 경로만 받으면(exe에 끌어다 놓기, 예전 "연결 프로그램") 모두 압축 파일이면 여기에 풀기, 아니면 `.7z`로 압축합니다.
+- 동사가 끝나면 `QSettings`를 기록하고 `TerminateProcess`로 바로 끝냅니다(CLI와 같은 이유).
+- 인자가 없으면 설정 창(`settingswindow.cpp`)을 띄웁니다. 설정은 `HKCU\Software\embistel\Vyra`의 `quick/method7z`, `quick/engine`, `ui/language`에 저장합니다. 0.2의 옵션 대화상자는 7z 방식을 LZ4로 저장해 두었기 때문에, 한 번 클릭용 기본값은 새 키를 씁니다.
 
 ## 설치 프로그램 (MSI)
 
@@ -119,15 +127,15 @@ nvCOMP의 청크는 각각 완결된 raw Deflate 스트림입니다. ZIP 항목�
   - 레지스트리 루트는 HKMU라서, 사용자용 설치는 HKCU에, 모든 사용자용 설치는 HKLM에 씁니다.
 - **같은 버전 다시 설치**: 다시 빌드해도 버전이 같으므로 `MajorUpgrade AllowSameVersionUpgrades="yes"`로 설치된 것을 교체합니다. 그래서 ICE61 경고는 예상된 것입니다.
 - **메뉴**:
-  - `ShellIntegration::install`과 같은 키와 명령을 쓰고, `VyraLayout=2`와 `VyraInstaller=msi`를 함께 씁니다.
-  - 글자는 간접 문자열 `@Vyra.exe,-<id>`이고, `resources/windows.rc`의 문자열 표(101–105 압축, 110–115 풀기, 120 형식 이름)를 Windows가 사용자 표시 언어로 고릅니다.
+  - `ShellIntegration::install`과 같은 키와 명령을 쓰고, `VyraLayout=3`과 `VyraInstaller=msi`를 함께 씁니다.
+  - 글자는 간접 문자열 `@Vyra.exe,-<id>`이고, `resources/windows.rc`의 문자열 표(201–202 압축, 210 풀기 메뉴 이름, 211–213 풀기·테스트)를 Windows가 사용자 표시 언어로 고릅니다.
   - 영어 표는 en-US로 둡니다. 언어 중립(neutral)으로 두면 한국어 Windows에서도 항상 영어가 선택되기 때문입니다.
-  - 탐색기는 이 문자열을 캐시(MuiCache)하므로 리소스를 바꾸면 예전 글자가 보일 수 있습니다.
+  - 탐색기는 이 문자열을 id별로 캐시(MuiCache)합니다. 글자를 바꿀 때는 id도 새로 정하세요. 그래서 구성 3은 0.2의 101–120 대신 201번대를 씁니다.
 - **소유권**:
   - `VyraInstaller=msi`가 있거나 HKLM에 메뉴가 있으면 `ShellIntegration::isInstallerManaged()`가 참입니다.
-  - 이때 앱은 메뉴를 쓰거나 지우지 않습니다. 도구 메뉴, `--install-shell`/`--uninstall-shell`, 언어 변경 시 갱신, 자동 갱신 모두 해당됩니다.
-  - 모든 사용자용 MSI 메뉴를 휴대용 사본의 사용자별 메뉴가 가리는 경우(같은 이름이면 HKCU가 이김)는 도구 메뉴에서 그 사용자별 메뉴만 제거하도록 안내합니다.
-- **시험 방법**: 사용자용 설치는 관리자 권한이 필요 없어 이 PC에서 끝까지 시험했습니다.
+  - 이때 앱은 메뉴를 쓰거나 지우지 않습니다. 설정 창의 메뉴 버튼, `--install-shell`/`--uninstall-shell`, 언어 변경 시 갱신, 자동 갱신 모두 해당됩니다.
+  - 모든 사용자용 MSI 메뉴를 휴대용 사본의 사용자별 메뉴가 가리는 경우(같은 이름이면 HKCU가 이김)는 설정 창에서 그 사용자별 메뉴만 제거하도록 안내합니다.
+- **시험 방법**: 사용자용 설치는 관리자 권한이 필요 없어 이 PC에서 끝까지 시험했습니다(0.2, 메뉴 구성 2 기준. 구성 3의 `Product.wxs`로 만든 MSI는 아직 다시 시험하지 않았습니다).
   - `msiexec /i ... /qn`으로 설치하고 파일, 레지스트리, 시작 메뉴, 메뉴 글자 해석을 확인했습니다.
   - 설치된 exe로 탐색기 명령을 실행했습니다. 다중 선택 동시 실행도 포함합니다.
   - 같은 버전을 다시 설치해서 제품 등록이 하나만 남는지 확인했습니다.
@@ -140,7 +148,7 @@ nvCOMP의 청크는 각각 완결된 raw Deflate 스트림입니다. ZIP 항목�
 - `VYRA_AUTO=cpu|gpu`: Auto 엔진 판단을 고정, `VYRA_HYBRID=0..3`: 하이브리드 모드(0 끔, 1 GPU 준비 전까지만 CPU, 2 기본, 3 테스트용 혼합)
 - `vyra-cli bench <경로>`: 파일 캐시에서 읽고 출력은 버려 파이프라인만 측정 (AUTO/GPU/CPU)
 - `vyra_backend_bench <파일> [스레드] [MiB]`: I/O 없이 백엔드만 측정
-- `VYRA_SCREENSHOT=<폴더>`: 메인 창과 압축 대화상자를 PNG로 저장하고 종료. `-platform offscreen`과 `QT_QPA_FONTDIR=C:\Windows\Fonts`를 함께 쓰면 화면에 창을 띄우지 않습니다 (`platforms\qoffscreen.dll` 필요).
+- `VYRA_SCREENSHOT=<폴더>`: 인자 없이 실행하면 설정 창을 `settings-window.png`로 저장하고 종료, 동사를 실행하면 진행률 창을 3분의 1 지점에서 `progress.png`로 저장(창이 뜰 만큼 큰 입력 필요). `-platform offscreen`과 `QT_QPA_FONTDIR=C:\Windows\Fonts`를 함께 쓰면 화면에 창을 띄우지 않습니다 (`platforms\qoffscreen.dll` 필요).
 
 ## 번역
 

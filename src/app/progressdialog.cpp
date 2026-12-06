@@ -1,6 +1,7 @@
 #include "app/progressdialog.h"
 #include "app/qtbridge.h"
 
+#include <QDir>
 #include <QEventLoop>
 #include <QFontMetrics>
 #include <QFormLayout>
@@ -124,6 +125,13 @@ void ProgressDialog::refresh()
     else if (p.phase != vyra::Phase::Compressing)
         m_ratio->setText(QStringLiteral("—"));
     if (!p.backend.empty()) m_backend->setText(fromUtf8(p.backend));
+    // Documentation aid: VYRA_SCREENSHOT=<dir> saves the window once, a third
+    // of the way through.
+    if (!m_screenshotTaken && isVisible() && p.bytesTotal && p.bytesDone * 3 >= p.bytesTotal) {
+        const QString shots = qEnvironmentVariable("VYRA_SCREENSHOT");
+        if (!shots.isEmpty()) grab().save(QDir(shots).filePath(QStringLiteral("progress.png")));
+        m_screenshotTaken = true;
+    }
 }
 
 JobOutcome ProgressDialog::run(QWidget *parent, const QString &title, const QString &subtitle, JobRunner::Work work)

@@ -1,30 +1,33 @@
 # Vyra
 
-**NVIDIA nvCOMP 기반 GPU 가속 압축 프로그램.** 7z / zip 압축 파일과 .gz / .lz4 파일을 GPU(또는 CPU 전체 코어)로 만들고, 결과물은 **표준 형식 그대로**라서 다른 PC에서도 7-Zip·Windows 탐색기·gzip 등으로 바로 풀 수 있습니다. UI는 [LMDB Archiver](https://github.com/embistel/LMDBArchiver)와 같은 Qt Widgets 스타일이며, 7-Zip처럼 탐색기 오른쪽 클릭 메뉴와 통합됩니다.
+**Windows 탐색기 메뉴에서 바로 하는 고속 압축·해제.** 파일이나 폴더를 골라 우클릭하면 옆에 `.7z`나 `.zip`이 생기고, 압축 파일을 우클릭하면 풀거나 테스트합니다. 압축은 GPU(NVIDIA nvCOMP)나 CPU 전체 코어 중 그 PC와 데이터에 더 빠른 쪽에서 하고, 결과물은 **표준 형식 그대로**라서 어느 PC에서나 7-Zip·Windows 탐색기·gzip 등으로 풀 수 있습니다. 압축 파일 탐색 창이나 옵션 대화상자는 없고, 작업 중에만 진행률 창이 뜹니다.
 
 [English](README.md)
 
-![메인 창](docs/images/main-window.ko.png)
+![진행률 창](docs/images/progress.ko.png)
 
 ## 주요 기능
 
+- **한 번 클릭하는 탐색기 메뉴 (관리자 권한 불필요)**:
+  - 파일·폴더 → *Vyra ▸ 7z로 압축 / ZIP으로 압축 (어디서나 열림)*. 선택한 항목 옆에 그 이름으로 만듭니다(`<이름>.7z`, 이미 있으면 `<이름> (2).7z`). 여러 개를 선택하면 그 폴더 이름의 압축 파일 하나로 묶습니다.
+  - `.7z`, `.zip`, `.gz`, `.tgz`, `.lz4` → *Vyra 압축 풀기 ▸ 여기에 풀기 / 폴더를 만들어 풀기 / 압축 파일 테스트*.
+  - 입력할 것이 없습니다: `.7z`는 Zstd(설정 창에서 LZ4로 변경 가능), `.zip`은 Deflate, 둘 다 가장 빠른 수준입니다. 풀 때 같은 파일이 이미 있으면 한 번 묻고(모두 바꾸기 / 기존 유지 / 취소), 오류가 나면 알려 줍니다.
+  - 같은 `Vyra.exe`의 이전 버전이 설치한 메뉴는 다음 실행 때 자동으로 갱신됩니다.
+- **스마트 "여기에 풀기"**: 최상위 항목이 하나면 그 자리에, 여러 개면 압축 파일 이름의 폴더를 만들어 풉니다. *폴더를 만들어 풀기*는 항상 `<이름>\` 폴더를 만듭니다.
 - **GPU·CPU 엔진**: GPU의 nvCOMP 5.3과 전 코어 CPU(zlib-ng / LZ4 / Zstd)가 같은 형식(Deflate · LZ4 · Zstd, 64 KiB 청크 단위)을 만들고, *자동*이 그 PC와 데이터에 더 빠른 쪽을 고릅니다. GPU가 없으면 모두 CPU로 처리합니다.
 - **표준 형식 출력**
   | 만든 형식 | 열 수 있는 프로그램 |
   |---|---|
   | `.zip` (Deflate / 저장) | Windows 탐색기, 7-Zip, 반디집 등 모든 ZIP 프로그램 |
-  | `.7z` Deflate / 저장 | **공식 7-Zip**, NanaZip 등 |
+  | `.7z` Deflate / 저장 (`vyra-cli`) | **공식 7-Zip**, NanaZip 등 |
   | `.7z` LZ4 / Zstd | NanaZip, 7-Zip-zstd, 공식 7-Zip + [코덱 플러그인](https://github.com/mcmilk/7-Zip-zstd/releases)(`Codecs\lz4.dll`, `zstd.dll`) |
-  | `.gz` (gzip, 파일마다 하나) | 7-Zip, 반디집, WinRAR, gzip과 모든 Unix 도구, Python |
-  | `.lz4` (LZ4 프레임, 파일마다 하나) | `lz4` 도구, 7-Zip-zstd, NanaZip, python-lz4 |
+  | `.gz` (gzip, 파일마다 하나, `vyra-cli`) | 7-Zip, 반디집, WinRAR, gzip과 모든 Unix 도구, Python |
+  | `.lz4` (LZ4 프레임, 파일마다 하나, `vyra-cli`) | `lz4` 도구, 7-Zip-zstd, NanaZip, python-lz4 |
 
-  > 공식 7-Zip은 LZ4/Zstd 방식을 기본 내장하지 않습니다. "어느 PC에서나 7-Zip으로" 풀려야 한다면 **7z + Deflate**, **zip** 또는 **gz**를 고르세요 (압축 대화상자에 호환성 안내가 표시됩니다). 코덱 플러그인은 `.7z` 안의 LZ4/Zstd만 추가하므로, 단독 `.lz4` 파일은 7-Zip-zstd, NanaZip, `lz4` 도구로 엽니다.
+  > 공식 7-Zip은 LZ4/Zstd 방식을 기본 내장하지 않습니다. "어느 PC에서나 7-Zip으로" 풀려야 한다면 **ZIP으로 압축**을 쓰거나, `vyra-cli`에서 `-m deflate`(7z) 또는 `gz`를 쓰세요 (설정 창에도 안내가 있습니다). 코덱 플러그인은 `.7z` 안의 LZ4/Zstd만 추가하므로, 단독 `.lz4` 파일은 7-Zip-zstd, NanaZip, `lz4` 도구로 엽니다.
 - **해제/테스트**: Vyra가 만든 파일뿐 아니라 일반 7-Zip 압축 파일(LZMA, LZMA2, BCJ, 압축된 헤더), 일반 ZIP(Deflate, Zstd), 모든 gzip 파일(여러 멤버, `.tgz` → `.tar`), 모든 LZ4 프레임 파일(연결 블록, 블록/콘텐츠 체크섬)도 풀 수 있습니다. LZ4/Zstd는 블록 단위 병렬(GPU 또는 CPU)로 풉니다. 모든 CRC와 체크섬을 검증합니다. Vyra가 만든 `.lz4`에는 체크섬이 없으므로(`lz4 --no-frame-crc`와 같음) 테스트는 기록된 크기대로 풀리는지를 확인합니다.
-- **탐색기 통합 (관리자 권한 불필요)**: 파일·폴더 우클릭 → *Vyra ▸ 압축하기… / 7z로 빠르게 압축 (GPU) / ZIP으로 압축 / 각 파일을 .gz로 압축 / 각 파일을 .lz4로 압축*, `.7z`·`.zip`·`.gz`·`.tgz`·`.lz4` 우클릭 → *Vyra 압축 풀기 ▸ Vyra로 열기 / 여기에 풀기 / 폴더를 만들어 풀기 / 압축 풀기… / 테스트*. 여러 파일을 선택해도 하나의 압축 파일로 묶고, gz / lz4는 파일마다 옆에 `<파일>.gz` / `<파일>.lz4`를 만듭니다(폴더는 안의 모든 파일, 원본 유지). 같은 `Vyra.exe`의 이전 버전이 설치한 메뉴는 다음 실행 때 자동으로 갱신됩니다. Vyra를 다른 폴더로 옮겼다면 *도구 ▸ Windows 탐색기 통합*에서 갱신하세요.
-- **스마트 "여기에 풀기"**: 최상위 항목이 하나면 그 자리에, 여러 개면 압축 파일 이름의 폴더를 만들어 풉니다.
-- 드래그 앤 드롭(넣으면 압축/열기, 끌어내면 추출), 진행률 창(속도·남은 시간·압축률·엔진), 한국어/영어 UI, CLI(`vyra-cli`).
-
-![압축 대화상자](docs/images/compress-dialog.ko.png)
+- **압축 파일 탐색기 없음**: Vyra는 압축 파일을 열어 보거나 고치지 않습니다. 안을 보거나 파일 하나만 꺼내려면 탐색기, 7-Zip, NanaZip을 쓰세요.
+- 진행률 창(속도·남은 시간·압축률·엔진), 한국어/영어 UI, CLI(`vyra-cli`, 파일별 `.gz` / `.lz4`도 만듦).
 
 ## 동작 원리
 
@@ -54,8 +57,8 @@
 | 도구 / 설정 | 시간 | 속도 | 압축 후 크기 | 7-Zip 최고속 대비 |
 |---|---|---|---|---|
 | 7-Zip 26.02 `7z -mx1` (가장 빠른 설정, 32스레드) | 6.81 s | 0.58 GiB/s | 12.2% | 1배 |
-| **Vyra `.7z` (기본: LZ4)** | **1.31 s** | **3.01 GiB/s** | 27.6% | **5.2배** |
-| Vyra `.7z` Zstd | 1.35 s | 2.92 GiB/s | 18.2% | 5.0배 |
+| **Vyra `.7z` LZ4 (`vyra-cli` 기본값)** | **1.31 s** | **3.01 GiB/s** | 27.6% | **5.2배** |
+| Vyra `.7z` Zstd (탐색기 메뉴 기본값) | 1.35 s | 2.92 GiB/s | 18.2% | 5.0배 |
 | Vyra `.zip` (Deflate) | 1.48 s | 2.68 GiB/s | 24.4% | 4.6배 |
 | Vyra `.7z` LZ4, GPU 강제(`--gpu`) | 1.76 s | 2.24 GiB/s | 28.9% | 3.9배 |
 
@@ -65,8 +68,8 @@
 
 - **어느 엔진이 일하나?** 이 32코어 PC에서는 *자동*이 이 코덱들에 CPU 경로를 고릅니다. 새 프로세스에서 GPU 경로는 CUDA 시작에 약 0.45초를 먼저 쓰고, 모든 데이터가 PCIe 3.0을 두 번 지나기 때문입니다. GPU 엔진 단독으로는 여기서 2.4–2.9 GiB/s(데워진 상태, 출력 버림)를 냅니다. 코어가 적은 CPU에서는 GPU가 더 빠르고, 그 경우 자동이 GPU를 고릅니다(CUDA 시작 동안에는 CPU가 먼저 압축).
 - 속도는 코덱만큼 입출력 경로에서 나옵니다: 아카이브 직접 I/O 기록(캐시 경유 0.85 GB/s 대비 2.6 GB/s), 입력은 일부 메모리 매핑·일부 복사로 높은 우선순위 스레드가 읽기, CRC32를 압축과 같은 패스에서 계산, 종료 시 정리 생략.
-- 압축 후 크기는 7-Zip LZMA2보다 큽니다(27.6% / 18.2% 대 12.2%). 속도를 위해 압축률을 양보한 설계입니다. 같은 속도로 더 작게 만들려면 Zstd를 쓰세요.
-- 같은 PC의 다른 프로그램 부하가 있는 상태에서 측정했습니다. 기본 설정의 라운드별 배율은 4.7–5.6배였습니다.
+- 압축 후 크기는 7-Zip LZMA2보다 큽니다(27.6% / 18.2% 대 12.2%). 속도를 위해 압축률을 양보한 설계입니다. 탐색기 메뉴의 기본값인 Zstd는 같은 속도에서 LZ4보다 약 3분의 1 작습니다.
+- 같은 PC의 다른 프로그램 부하가 있는 상태에서 측정했습니다. LZ4의 라운드별 배율은 4.7–5.6배였습니다.
 
 **gz와 lz4, 4.45 GiB 단일 파일** (위 파일 + 그 앞 512 MiB, gzip 크기 필드가 4 GiB를 넘어 한 바퀴 돎. 각 2회, 7-Zip은 1회):
 
@@ -87,17 +90,24 @@ Vyra의 gzip은 7-Zip보다 **43–49배** 빠릅니다. 7-Zip은 더 느린 Def
   - 모든 사용자용으로 설치하려면 관리자 명령 프롬프트에서 `msiexec /i Vyra-<버전>-x64.msi ALLUSERS=1`을 실행하세요. Program Files에 설치되고 모든 사용자에게 메뉴가 생깁니다.
   - 메뉴 글자는 각 사용자의 Windows 표시 언어를 따릅니다. 한국어가 아니면 영어로 나옵니다.
   - 아직 코드 서명이 없어서, 실행 전에 Windows SmartScreen 경고가 나옵니다.
-- **휴대용 `Vyra-<버전>-win64.zip`**: 아무 곳에나 풀어서 씁니다. 탐색기 메뉴는 **도구 ▸ Windows 탐색기 통합...** 에서 설치·갱신·제거합니다.
+- **휴대용 `Vyra-<버전>-win64.zip`**: 아무 곳에나 풀고 `Vyra.exe`를 실행해 **탐색기 메뉴에 추가**를 누릅니다(또는 `Vyra.exe --install-shell`). 같은 창에서 메뉴를 갱신하거나 제거합니다. Vyra를 다른 폴더로 옮겼을 때도 여기서 갱신하세요.
 - Windows 11에서는 "더 많은 옵션 표시" 아래에 메뉴가 나타납니다.
 
 ## 사용법
 
-### GUI
-`Vyra.exe` 실행 → 파일/폴더를 끌어다 놓거나 **압축**. 압축 파일을 끌어다 놓거나 **열기**로 내용을 보고 풀 수 있습니다. 설치 프로그램으로 설치한 경우 탐색기 메뉴는 Windows Installer가 관리합니다. 앱은 메뉴 상태를 보여 주기만 하고 건드리지 않습니다.
+### 탐색기
+파일·폴더를 우클릭해 *Vyra ▸ 7z로 압축 / ZIP으로 압축*, 압축 파일을 우클릭해 *Vyra 압축 풀기*를 고릅니다. 금방 끝나는 작업은 진행률 창 없이 끝납니다.
+
+### 설정 창
+`Vyra.exe`를 인자 없이 실행하면 작은 설정 창이 뜹니다: 탐색기 메뉴 상태(휴대용 사본은 추가·갱신·제거. 설치 프로그램이 만든 메뉴는 Windows Installer 소관이라 상태만 보여 줌), `.7z` 방식(Zstd 또는 LZ4), 엔진(자동 / GPU / CPU), 언어. 방식과 엔진은 다음 작업부터, 언어는 다음 실행부터 적용됩니다.
+
+![설정 창](docs/images/settings-window.ko.png)
+
+`Vyra.exe`(또는 바로 가기)에 파일·폴더를 끌어다 놓으면 `.7z`로 압축하고, 압축 파일을 놓으면 그 옆에 풉니다. 스크립트에서는 메뉴 동작을 바로 부를 수 있습니다: `Vyra.exe --add-7z | --add-zip | --extract-here | --extract-folder | --test | --add-gz | --add-lz4 <경로...>`, `--install-shell`, `--uninstall-shell`.
 
 ### CLI
 ```powershell
-vyra-cli a backup.7z D:\Photos D:\Docs          # 7z + LZ4 (GPU)
+vyra-cli a backup.7z D:\Photos D:\Docs          # 7z + LZ4 (CLI 기본값)
 vyra-cli a backup.7z D:\Data -m zstd             # 7z + Zstd
 vyra-cli a share.zip D:\Data                     # zip + Deflate (어디서나 열림)
 vyra-cli a backup.7z D:\Data -m deflate          # 공식 7-Zip 호환 7z
@@ -130,10 +140,11 @@ zlib-ng · LZ4 · Zstandard · LZMA SDK는 CMake가 자동으로 받아 정적�
 
 ## 로드맵
 
+- **파일이 많은 압축 파일의 빠른 해제**(파일별 재열기 제거, 파일 쓰기 병렬화)와 **PC별 실측으로 자동 엔진 보정**: [docs/REDESIGN-0.3.md](docs/REDESIGN-0.3.md), [docs/PERFORMANCE-RESEARCH.md](docs/PERFORMANCE-RESEARCH.md) 참고
 - GPU 엔진: 작업 사이에 CUDA 컨텍스트와 버퍼 유지(한 번 실행하는 작업에서 GPU의 가장 큰 불리함은 시작 비용), page-lock 비용 없이 큰 배치
 - **Intel / AMD 내장 그래픽 가속**: `Backend` 인터페이스에 Vulkan compute 또는 oneAPI/OpenCL 백엔드 추가
 - MSI·실행 파일 코드 서명, Windows 11 최상위 메뉴(IExplorerCommand, 서명된 패키지 필요)
-- Vyra가 만든 Deflate 압축과 `.gz`의 GPU 병렬 해제(청크 인덱스), 압축 파일 편집(추가/삭제), 암호화(AES-256), 분할 압축
+- Vyra가 만든 Deflate 압축과 `.gz`의 GPU 병렬 해제(청크 인덱스), 암호화(AES-256), 분할 압축
 - `.lz4` 콘텐츠 체크섬 옵션(순차 xxHash 계산 필요)
 
 ## 라이선스

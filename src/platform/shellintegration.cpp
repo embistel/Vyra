@@ -14,10 +14,15 @@ const QString kProgId = QStringLiteral("Vyra.Archive");
 // isOutdated() lets existing installs pick the change up.
 const QString kLayoutValue = QStringLiteral("VyraLayout");
 const QString kInstallerValue = QStringLiteral("VyraInstaller"); // "msi" on menus the MSI wrote
-constexpr int kLayout = 2; // 2: gz / tgz / lz4
+constexpr int kLayout = 3; // 2: gz / tgz / lz4; 3: one-click verbs only, no "Open with"
 const QStringList kArchiveExtensions = {QStringLiteral(".7z"), QStringLiteral(".zip"), QStringLiteral(".gz"),
                                         QStringLiteral(".tgz"), QStringLiteral(".lz4")};
-// Keys owned by Vyra (removed on uninstall), relative to Software\Classes.
+// First compress verb, whose command names the registered executable:
+// layout 3 and layouts 1-2.
+const QStringList kFirstVerbCommands = {QStringLiteral("*\\shell\\Vyra\\shell\\10add7z\\command"),
+                                        QStringLiteral("*\\shell\\Vyra\\shell\\10compress\\command")};
+// Keys owned by Vyra (removed on install and uninstall), relative to
+// Software\Classes. The last two only exist on menus of layout 1-2.
 const QStringList kOwnedKeys = {
     QStringLiteral("*\\shell\\Vyra"),
     QStringLiteral("Directory\\shell\\Vyra"),
@@ -112,46 +117,33 @@ bool addCascade(const QString &base, const QString &title, const QString &icon, 
 bool ShellIntegration::install(const QString &executable, bool korean, QString *error)
 {
     if (error) error->clear();
-    // Start from a clean state so renamed verbs from older versions disappear.
+    // Start from a clean state so renamed verbs and the "Open with" entries
+    // of older versions disappear.
     for (const QString &key : kOwnedKeys) removeTree(key, nullptr);
+    for (const QString &ext : kArchiveExtensions) removeValue(ext + QStringLiteral("\\OpenWithProgids"), kProgId);
     const QString exe = QDir::toNativeSeparators(executable);
     const QString quoted = u'"' + exe + u'"';
     const QString appIcon = quoted + QStringLiteral(",0");
     const QString archiveIcon = quoted + QStringLiteral(",1");
     auto t = [korean](const char *en, const char *ko) { return korean ? QString::fromUtf8(ko) : QString::fromUtf8(en); };
 
+    // A multi-selection becomes one archive next to it (singleinstance.cpp).
     const QList<Verb> compressVerbs = {
-        {QStringLiteral("10compress"), t("Compress...", "압축하기..."), QStringLiteral("--compress \"%1\"")},
-        {QStringLiteral("20add7z"), t("Fast compress to .7z (GPU)", "7z로 빠르게 압축 (GPU)"), QStringLiteral("--add-7z \"%1\"")},
-        {QStringLiteral("30addzip"), t("Compress to .zip", "ZIP으로 압축"), QStringLiteral("--add-zip \"%1\"")},
-        // gz / lz4 hold one file: every selected file (folders: every file
-        // inside) gets its own .gz / .lz4 next to it.
-        {QStringLiteral("40addgz"), t("Compress each file to .gz", "각 파일을 .gz로 압축"), QStringLiteral("--add-gz \"%1\"")},
-        {QStringLiteral("50addlz4"), t("Compress each file to .lz4", "각 파일을 .lz4로 압축"), QStringLiteral("--add-lz4 \"%1\"")},
+        {QStringLiteral("10add7z"), t("Compress to .7z", "7z로 압축"), QStringLiteral("--add-7z \"%1\"")},
+        {QStringLiteral("20addzip"), t("Compress to .zip (opens anywhere)", "ZIP으로 압축 (어디서나 열림)"), QStringLiteral("--add-zip \"%1\"")},
     };
     const QList<Verb> extractVerbs = {
-        {QStringLiteral("10open"), t("Open with Vyra", "Vyra로 열기"), QStringLiteral("\"%1\"")},
-        {QStringLiteral("20here"), t("Extract Here", "여기에 풀기"), QStringLiteral("--extract-here \"%1\"")},
-        {QStringLiteral("30folder"), t("Extract to Folder", "폴더를 만들어 풀기"), QStringLiteral("--extract-folder \"%1\"")},
-        {QStringLiteral("40dialog"), t("Extract...", "압축 풀기..."), QStringLiteral("--extract-dialog \"%1\"")},
-        {QStringLiteral("50test"), t("Test Archive", "압축 파일 테스트"), QStringLiteral("--test \"%1\"")},
+        {QStringLiteral("10here"), t("Extract Here", "여기에 풀기"), QStringLiteral("--extract-here \"%1\"")},
+        {QStringLiteral("20folder"), t("Extract to Folder", "폴더를 만들어 풀기"), QStringLiteral("--extract-folder \"%1\"")},
+        {QStringLiteral("30test"), t("Test Archive", "압축 파일 테스트"), QStringLiteral("--test \"%1\"")},
     };
     bool ok = true;
     ok &= addCascade(QStringLiteral("*\\shell\\Vyra"), QStringLiteral("Vyra"), appIcon, compressVerbs, quoted, error);
     ok &= addCascade(QStringLiteral("Directory\\shell\\Vyra"), QStringLiteral("Vyra"), appIcon, compressVerbs, quoted, error);
     ok &= setValue(QStringLiteral("*\\shell\\Vyra"), kLayoutValue, QString::number(kLayout), error);
-    for (const QString &ext : kArchiveExtensions) {
+    for (const QString &ext : kArchiveExtensions)
         ok &= addCascade(QStringLiteral("SystemFileAssociations\\") + ext + QStringLiteral("\\shell\\VyraExtract"),
                          t("Vyra Extract", "Vyra 압축 풀기"), archiveIcon, extractVerbs, quoted, error);
-        // "Open with" entry, leaving the user's default program alone.
-        ok &= setValue(ext + QStringLiteral("\\OpenWithProgids"), kProgId, QString(), error);
-    }
-    ok &= setValue(kProgId, {}, t("Vyra Archive", "Vyra 압축 파일"), error);
-    ok &= setValue(kProgId + QStringLiteral("\\DefaultIcon"), {}, archiveIcon, error);
-    ok &= setValue(kProgId + QStringLiteral("\\shell\\open\\command"), {}, quoted + QStringLiteral(" \"%1\""), error);
-    ok &= setValue(QStringLiteral("Applications\\Vyra.exe\\shell\\open\\command"), {}, quoted + QStringLiteral(" \"%1\""), error);
-    for (const QString &ext : kArchiveExtensions)
-        ok &= setValue(QStringLiteral("Applications\\Vyra.exe\\SupportedTypes"), ext, QString(), error);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return ok;
 }
@@ -183,8 +175,20 @@ bool ShellIntegration::isOutdated(const QString &executable)
 {
     // Only the app's own menu: an MSI menu is updated by the next MSI.
     if (!hasPortableMenu() || readValue(QStringLiteral("*\\shell\\Vyra"), kLayoutValue) == QString::number(kLayout)) return false;
-    const QString command = readValue(QStringLiteral("*\\shell\\Vyra\\shell\\10compress\\command"), {});
-    return command.startsWith(u'"' + QDir::toNativeSeparators(executable) + u'"', Qt::CaseInsensitive);
+    return registeredExecutable().compare(QDir::toNativeSeparators(executable), Qt::CaseInsensitive) == 0;
+}
+
+QString ShellIntegration::registeredExecutable()
+{
+    for (const QString &key : kFirstVerbCommands) {
+        const QString command = readValue(key, {});
+        // "<exe>" --verb "%1"
+        if (command.startsWith(u'"')) {
+            const qsizetype end = command.indexOf(u'"', 1);
+            if (end > 1) return command.mid(1, end - 1);
+        }
+    }
+    return {};
 }
 
 #else
@@ -201,6 +205,7 @@ bool ShellIntegration::uninstall(QString *error)
 bool ShellIntegration::isInstalled() { return false; }
 bool ShellIntegration::isMachineInstalled() { return false; }
 bool ShellIntegration::isOutdated(const QString &) { return false; }
+QString ShellIntegration::registeredExecutable() { return {}; }
 bool ShellIntegration::isInstallerManaged() { return false; }
 bool ShellIntegration::hasPortableMenu() { return false; }
 #endif

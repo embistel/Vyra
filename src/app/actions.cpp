@@ -1,7 +1,7 @@
 #include "app/actions.h"
-#include "app/compressdialog.h"
 #include "app/progressdialog.h"
 #include "app/qtbridge.h"
+#include "app/settings.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -11,14 +11,6 @@
 #include <QSet>
 
 namespace {
-bool isSelected(const QString &path, const QStringList &selection)
-{
-    if (selection.isEmpty()) return true;
-    for (const QString &s : selection)
-        if (path == s || path.startsWith(s + u'/')) return true;
-    return false;
-}
-
 void reportProblems(QWidget *parent, const QString &title, const JobOutcome &outcome)
 {
     if (outcome.cancelled) return;
@@ -41,8 +33,7 @@ void reportProblems(QWidget *parent, const QString &title, const JobOutcome &out
 
 // Asks once when the extraction would replace existing files.
 // Returns false when the user cancels.
-bool confirmOverwrite(QWidget *parent, const QString &archive, const QString &destination, const QStringList &selection,
-                      bool &overwrite)
+bool confirmOverwrite(QWidget *parent, const QString &archive, const QString &destination, bool &overwrite)
 {
     overwrite = true;
     vyra::ArchiveListing listing;
@@ -55,7 +46,7 @@ bool confirmOverwrite(QWidget *parent, const QString &archive, const QString &de
     const vyra::fs::path dest = toPath(destination);
     std::error_code ec;
     for (const vyra::Entry &e : listing.entries) {
-        if (e.directory || !isSelected(fromUtf8(e.path), selection)) continue;
+        if (e.directory) continue;
         const vyra::fs::path rel = vyra::safeRelativePath(e.path);
         if (!rel.empty() && vyra::fs::exists(dest / rel, ec)) ++existing;
         if (existing >= 10000) break;
@@ -86,23 +77,6 @@ QString runCompress(QWidget *parent, const QStringList &inputs, const QString &a
 }
 } // namespace
 
-QString Actions::compressInteractive(QWidget *parent, const QStringList &inputs)
-{
-    if (inputs.isEmpty()) return {};
-    CompressDialog dialog(inputs, parent);
-    if (dialog.exec() != QDialog::Accepted) return {};
-    const vyra::CompressOptions options = dialog.options();
-    if (vyra::singleFileFormat(options.format)) {
-        if (!compressEach(parent, inputs, options)) return {};
-        // One file: its .gz / .lz4; otherwise the folder holding the outputs.
-        const QFileInfo first(inputs.first());
-        const QString single = first.absoluteFilePath() + u'.' + QString::fromLatin1(vyra::formatName(options.format));
-        if (inputs.size() == 1 && first.isFile() && QFileInfo(single).isFile()) return single;
-        return inputs.size() == 1 && first.isDir() ? first.absoluteFilePath() : first.absolutePath();
-    }
-    return runCompress(parent, inputs, dialog.archivePath(), options);
-}
-
 bool Actions::compressEach(QWidget *parent, const QStringList &inputs, const vyra::CompressOptions &options)
 {
     if (inputs.isEmpty()) return false;
@@ -120,17 +94,16 @@ bool Actions::compressEach(QWidget *parent, const QStringList &inputs, const vyr
 QString Actions::compressQuick(QWidget *parent, const QStringList &inputs, vyra::Format format)
 {
     if (inputs.isEmpty()) return {};
-    const QString archive = CompressDialog::defaultArchivePath(inputs, QString::fromLatin1(vyra::formatName(format)));
-    return runCompress(parent, inputs, archive, CompressDialog::savedOptions(format));
+    const QString archive = Settings::archivePathFor(inputs, QString::fromLatin1(vyra::formatName(format)));
+    return runCompress(parent, inputs, archive, Settings::compressOptions(format));
 }
 
-bool Actions::extract(QWidget *parent, const QString &archive, const QString &destination, const QStringList &selection)
+bool Actions::extract(QWidget *parent, const QString &archive, const QString &destination)
 {
     bool overwrite = true;
-    if (!confirmOverwrite(parent, archive, destination, selection, overwrite)) return false;
+    if (!confirmOverwrite(parent, archive, destination, overwrite)) return false;
     vyra::ExtractOptions options;
     options.overwrite = overwrite;
-    for (const QString &s : selection) options.selection.push_back(toUtf8(s));
     const QString title = QCoreApplication::translate("Actions", "Extracting");
     const JobOutcome outcome = ProgressDialog::run(parent, title,
         QFileInfo(archive).fileName() + QStringLiteral("  →  ") + QDir::toNativeSeparators(destination),

@@ -190,19 +190,15 @@ if(VYRA_BUILD_GUI)
         src/app/actions.h
         src/app/app.cpp
         src/app/app.h
-        src/app/archivemodel.cpp
-        src/app/archivemodel.h
-        src/app/compressdialog.cpp
-        src/app/compressdialog.h
-        src/app/dropview.cpp
-        src/app/dropview.h
         src/app/jobrunner.cpp
         src/app/jobrunner.h
-        src/app/mainwindow.cpp
-        src/app/mainwindow.h
         src/app/progressdialog.cpp
         src/app/progressdialog.h
         src/app/qtbridge.h
+        src/app/settings.cpp
+        src/app/settings.h
+        src/app/settingswindow.cpp
+        src/app/settingswindow.h
         src/app/singleinstance.cpp
         src/app/singleinstance.h
         src/platform/shellintegration.cpp
@@ -222,8 +218,7 @@ if(VYRA_BUILD_GUI)
     # app_ko.qm next to the executable, loaded at runtime via QTranslator.
     qt6_add_translations(Vyra
         TS_FILES translations/app_ko.ts
-        SOURCES src/app/actions.cpp src/app/app.cpp src/app/archivemodel.cpp src/app/compressdialog.cpp
-                src/app/dropview.cpp src/app/mainwindow.cpp src/app/progressdialog.cpp
+        SOURCES src/app/actions.cpp src/app/app.cpp src/app/progressdialog.cpp src/app/settingswindow.cpp
         LUPDATE_OPTIONS -no-obsolete
         QM_FILES_OUTPUT_VARIABLE ko_qm_files)
     add_dependencies(Vyra Vyra_lrelease)

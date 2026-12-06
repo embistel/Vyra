@@ -47,4 +47,5 @@ private:
     QTimer *m_timer = nullptr;
     struct Sample { double seconds; std::uint64_t bytes; };
     std::deque<Sample> m_samples;
+    bool m_screenshotTaken = false;
 };
