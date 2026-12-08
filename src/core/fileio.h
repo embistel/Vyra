@@ -38,6 +38,13 @@ private:
     fs::path m_path;
 };
 
+// Time and attributes an extracted file gets just before it is closed.
+struct FileMetadata {
+    std::uint64_t mtime = 0;      // FILETIME, 0 = leave as is
+    std::uint32_t attributes = 0; // as in Entry::attributes
+    bool hasAttributes = false;
+};
+
 class OutFile {
 public:
     OutFile();
@@ -56,7 +63,10 @@ public:
     // direct mode the patch is applied when the file is closed.
     void writeAt(std::uint64_t offset, const void *data, std::size_t size);
     std::uint64_t tell() const { return m_position; }
-    void close();
+    // metadata: set through the handle that wrote the file, after the last
+    // write, so the file is not opened a second time (on Windows each open
+    // of a new file costs a file system and real-time scan round trip).
+    void close(const FileMetadata *metadata = nullptr);
     bool isOpen() const { return m_file != nullptr || m_direct != nullptr; }
 
 private:
@@ -79,8 +89,40 @@ FileStat statPath(const fs::path &path);
 // Positional read with its own handle (safe to call from many threads).
 // Returns the number of bytes read; throws if the file cannot be opened.
 std::size_t readFileRange(const fs::path &path, std::uint64_t offset, void *data, std::size_t size);
+
+// An open file for positional reads. Reads through one handle are
+// serialised by the system, so threads reading one file in parallel each
+// use their own ReadHandle.
+class ReadHandle {
+public:
+    explicit ReadHandle(const fs::path &path);
+    ~ReadHandle();
+    ReadHandle(const ReadHandle &) = delete;
+    ReadHandle &operator=(const ReadHandle &) = delete;
+    // Returns the number of bytes read (short at the end of the file).
+    std::size_t readAt(std::uint64_t offset, void *data, std::size_t size) const;
+
+private:
+    fs::path m_path;
+#ifdef _WIN32
+    void *m_handle = nullptr;
+#else
+    int m_fd = -1;
+#endif
+};
 // Best effort; failures are ignored (metadata is not worth failing an extract).
 void applyFileMetadata(const fs::path &path, std::uint64_t mtime, std::uint32_t attributes, bool hasAttributes);
+// Lets an existing file be replaced: clears read-only, and on Windows hidden
+// and system too (creating over a hidden or system file is refused).
+void makeOverwritable(const fs::path &path);
+// Writes a whole file from memory and sets its metadata through the same
+// handle, with no stdio buffer (extraction writes many small files). If the
+// first open fails, creates the folder or makes an existing file writable
+// and tries once more. Safe to call from many threads for different paths.
+void writeWholeFile(const fs::path &path, const void *data, std::size_t size, const FileMetadata &metadata);
+// Equal for two paths that name the same file: case-folded on Windows, where
+// NTFS ignores case.
+fs::path::string_type pathKey(const fs::path &path);
 
 std::string systemErrorText();
 
@@ -100,6 +142,8 @@ void unmapFileView(FileView &view);
 // Whole pages from the OS (not touched yet); freePages releases them.
 void *allocatePages(std::size_t bytes);
 void freePages(void *pointer);
+// Installed RAM (8 GiB when unknown).
+std::uint64_t physicalMemory();
 
 // Seconds since this process was created (VYRA_PROFILE timelines).
 double processUptime();

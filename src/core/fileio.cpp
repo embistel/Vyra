@@ -26,6 +26,28 @@ namespace vyra {
 namespace {
 constexpr std::size_t kStdioBuffer = 1 << 20;
 
+#ifdef _WIN32
+// Attribute bits restored on extraction. A lone ARCHIVE bit is what a new
+// file has anyway, so it is left alone.
+DWORD restoredAttributes(std::uint32_t attributes, bool hasAttributes)
+{
+    if (!hasAttributes) return 0;
+    const DWORD keep = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE;
+    const DWORD value = attributes & keep;
+    return value == FILE_ATTRIBUTE_ARCHIVE ? 0 : value;
+}
+
+// Sets the time and attributes through a handle with write access, after
+// the last write (NTFS then keeps the time at close). Best effort.
+void applyMetadata(HANDLE file, const FileMetadata &m)
+{
+    FILE_BASIC_INFO info{};
+    info.LastWriteTime.QuadPart = LONGLONG(m.mtime); // 0: unchanged
+    info.FileAttributes = restoredAttributes(m.attributes, m.hasAttributes); // 0: unchanged
+    if (info.LastWriteTime.QuadPart || info.FileAttributes) SetFileInformationByHandle(file, FileBasicInfo, &info, sizeof(info));
+}
+#endif
+
 std::FILE *openFile(const fs::path &path, bool write)
 {
 #ifdef _WIN32
@@ -252,8 +274,9 @@ struct OutFile::Direct {
         }
     }
 
-    // Writes out everything, trims the sector padding, applies the patches.
-    void finish(std::uint64_t length)
+    // Writes out everything, trims the sector padding, applies the patches,
+    // then the metadata (after every write, including the workers').
+    void finish(std::uint64_t length, const FileMetadata *metadata)
     {
         // A final partial block is written whole (padded) only if it starts
         // sector aligned, which every block does: blocks are kBlock apart.
@@ -263,6 +286,7 @@ struct OutFile::Direct {
         FILE_END_OF_FILE_INFO eof{};
         eof.EndOfFile.QuadPart = LONGLONG(length);
         if (!SetFileInformationByHandle(main, FileEndOfFileInfo, &eof, sizeof(eof))) fail("write failed", path);
+        if (patches.empty() && metadata) applyMetadata(main, *metadata);
         CloseHandle(main);
         main = INVALID_HANDLE_VALUE;
         if (patches.empty()) return;
@@ -280,6 +304,7 @@ struct OutFile::Direct {
                 fail("write failed", path);
             }
         }
+        if (metadata) applyMetadata(h, *metadata);
         CloseHandle(h);
     }
 
@@ -301,7 +326,7 @@ struct OutFile::Direct {
 struct OutFile::Direct {
     static std::unique_ptr<Direct> open(const fs::path &) { return nullptr; }
     void write(const std::uint8_t *, std::size_t) {}
-    void finish(std::uint64_t) {}
+    void finish(std::uint64_t, const FileMetadata *) {}
     struct Patch { std::uint64_t offset; std::vector<std::uint8_t> bytes; };
     std::vector<Patch> patches;
 };
@@ -351,18 +376,24 @@ void OutFile::writeAt(std::uint64_t offset, const void *data, std::size_t size)
     if (seek64(m_file, m_position) != 0) fail("seek failed", m_path);
 }
 
-void OutFile::close()
+void OutFile::close(const FileMetadata *metadata)
 {
     if (m_direct) {
         auto direct = std::move(m_direct);
-        direct->finish(m_position);
+        direct->finish(m_position, metadata);
         return;
     }
     if (!m_file) return;
     const bool ok = std::fflush(m_file) == 0;
+#ifdef _WIN32
+    if (ok && metadata) applyMetadata(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(m_file))), *metadata);
+#endif
     const bool closed = std::fclose(m_file) == 0;
     m_file = nullptr;
     if (!ok || !closed) fail("write failed", m_path);
+#ifndef _WIN32
+    if (metadata) applyFileMetadata(m_path, metadata->mtime, metadata->attributes, metadata->hasAttributes);
+#endif
 }
 
 FileView mapFileRange(const fs::path &path, std::uint64_t offset, std::size_t size)
@@ -432,6 +463,16 @@ void freePages(void *pointer)
 #endif
 }
 
+std::uint64_t physicalMemory()
+{
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) return status.ullTotalPhys;
+#endif
+    return std::uint64_t(8) << 30;
+}
+
 double processUptime()
 {
 #ifdef _WIN32
@@ -449,6 +490,56 @@ void profileMark(const char *what)
 {
     static const bool enabled = std::getenv("VYRA_PROFILE") != nullptr;
     if (enabled) std::fprintf(stderr, "[time] %-28s %7.3f s\n", what, processUptime());
+}
+
+ReadHandle::ReadHandle(const fs::path &path) : m_path(path)
+{
+#ifdef _WIN32
+    m_handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (m_handle == INVALID_HANDLE_VALUE) {
+        m_handle = nullptr;
+        fail("cannot open file", path);
+    }
+#else
+    m_fd = ::open(path.c_str(), O_RDONLY);
+    if (m_fd < 0) fail("cannot open file", path);
+#endif
+}
+
+ReadHandle::~ReadHandle()
+{
+#ifdef _WIN32
+    if (m_handle) CloseHandle(m_handle);
+#else
+    if (m_fd >= 0) ::close(m_fd);
+#endif
+}
+
+std::size_t ReadHandle::readAt(std::uint64_t offset, void *data, std::size_t size) const
+{
+    auto *p = static_cast<std::uint8_t *>(data);
+    std::size_t total = 0;
+    while (total < size) {
+#ifdef _WIN32
+        OVERLAPPED ov{};
+        const std::uint64_t at = offset + total;
+        ov.Offset = DWORD(at);
+        ov.OffsetHigh = DWORD(at >> 32);
+        DWORD got = 0;
+        const DWORD want = DWORD(std::min<std::size_t>(size - total, 1u << 30));
+        if (!ReadFile(m_handle, p + total, want, &got, &ov)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) break;
+            fail("read error", m_path);
+        }
+#else
+        const ssize_t got = ::pread(m_fd, p + total, size - total, off_t(offset + total));
+        if (got < 0) fail("read error", m_path);
+#endif
+        if (got == 0) break;
+        total += std::size_t(got);
+    }
+    return total;
 }
 
 std::size_t readFileRange(const fs::path &path, std::uint64_t offset, void *data, std::size_t size)
@@ -527,11 +618,7 @@ void applyFileMetadata(const fs::path &path, std::uint64_t mtime, std::uint32_t 
             CloseHandle(h);
         }
     }
-    if (hasAttributes) {
-        const DWORD keep = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE;
-        const DWORD value = attributes & keep;
-        if (value && value != FILE_ATTRIBUTE_ARCHIVE) SetFileAttributesW(path.c_str(), value);
-    }
+    if (const DWORD value = restoredAttributes(attributes, hasAttributes)) SetFileAttributesW(path.c_str(), value);
 #else
     if (mtime > kFileTimeUnixEpoch) {
         struct timeval tv[2];
@@ -541,6 +628,74 @@ void applyFileMetadata(const fs::path &path, std::uint64_t mtime, std::uint32_t 
     }
     if (hasAttributes && (attributes & 0x8000u)) ::chmod(path.c_str(), mode_t((attributes >> 16) & 07777));
 #endif
+}
+
+void makeOverwritable(const fs::path &path)
+{
+#ifdef _WIN32
+    constexpr DWORD blocking = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+    const DWORD a = GetFileAttributesW(path.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY) || !(a & blocking)) return;
+    const DWORD rest = a & ~blocking;
+    SetFileAttributesW(path.c_str(), rest ? rest : FILE_ATTRIBUTE_NORMAL);
+#else
+    std::error_code ec;
+    if (fs::exists(path, ec)) fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ec);
+#endif
+}
+
+void writeWholeFile(const fs::path &path, const void *data, std::size_t size, const FileMetadata &metadata)
+{
+#ifdef _WIN32
+    const auto open = [&] {
+        return CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    HANDLE h = open();
+    if (h == INVALID_HANDLE_VALUE) {
+        std::error_code ec;
+        fs::create_directories(path.parent_path(), ec);
+        makeOverwritable(path);
+        h = open();
+        if (h == INVALID_HANDLE_VALUE) fail("cannot create file", path);
+    }
+    const auto *p = static_cast<const std::uint8_t *>(data);
+    bool ok = true;
+    for (std::size_t done = 0; ok && done < size;) {
+        DWORD written = 0;
+        ok = WriteFile(h, p + done, DWORD(std::min<std::size_t>(size - done, std::size_t(1) << 30)), &written, nullptr) && written;
+        done += written;
+    }
+    if (ok) applyMetadata(h, metadata);
+    const DWORD code = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        SetLastError(code ? code : ERROR_WRITE_FAULT);
+        fail("write failed", path);
+    }
+#else
+    OutFile out;
+    try {
+        out.create(path);
+    } catch (const std::exception &) {
+        std::error_code ec;
+        fs::create_directories(path.parent_path(), ec);
+        makeOverwritable(path);
+        out.create(path);
+    }
+    out.write(data, size);
+    out.close(&metadata);
+#endif
+}
+
+fs::path::string_type pathKey(const fs::path &path)
+{
+    fs::path::string_type key = path.native();
+#ifdef _WIN32
+    if (!key.empty())
+        LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, key.c_str(), int(key.size()), key.data(), int(key.size()), nullptr,
+                      nullptr, 0);
+#endif
+    return key;
 }
 
 } // namespace vyra

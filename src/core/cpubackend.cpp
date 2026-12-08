@@ -197,6 +197,36 @@ public:
         });
     }
 
+    // Each chunk's pieces are checked right after it is decoded, while it is
+    // still in this core's cache, and on every thread instead of one.
+    bool decompressChecked(Method method, const std::uint8_t *input, const std::vector<Span> &chunks,
+                           std::uint8_t *output, const std::vector<Span> &outputs,
+                           std::vector<std::size_t> &actualSizes, const DecompressExtras &extras) override
+    {
+        if (!extras.pieces || !extras.crcs) {
+            decompress(method, input, chunks, output, outputs, actualSizes);
+            return false;
+        }
+        const std::vector<ChunkPiece> &pieces = *extras.pieces;
+        std::vector<std::uint32_t> &crcs = *extras.crcs;
+        crcs.assign(pieces.size(), 0);
+        // First piece of every chunk (pieces are sorted by chunk).
+        std::vector<std::size_t> first(chunks.size() + 1, pieces.size());
+        for (std::size_t k = pieces.size(); k-- > 0;) first[pieces[k].chunk] = k;
+        for (std::size_t i = chunks.size(); i-- > 0;) first[i] = std::min(first[i], first[i + 1]);
+        actualSizes.assign(chunks.size(), 0);
+        m_pool.parallelFor(chunks.size(), [&](std::size_t i) {
+            std::uint8_t *out = output + outputs[i].offset;
+            const std::size_t actual = decompressOne(method, input + chunks[i].offset, chunks[i].size, out, outputs[i].size);
+            actualSizes[i] = actual;
+            for (std::size_t k = first[i]; k < pieces.size() && pieces[k].chunk == i; ++k) {
+                const std::size_t b = std::min<std::size_t>(pieces[k].begin, actual), e = std::min<std::size_t>(pieces[k].end, actual);
+                crcs[k] = e > b ? crc32Update(0, out + b, e - b) : 0;
+            }
+        });
+        return true;
+    }
+
 private:
     static std::size_t compressOne(Method method, int level, const std::uint8_t *src, std::size_t size,
                                    std::uint8_t *dst, std::size_t cap)

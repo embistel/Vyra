@@ -107,8 +107,28 @@ struct CompressExtras {
     std::function<void()> inputReleased;
 };
 
+// A byte range of one decoded chunk: chunk index (into the call's chunk
+// list) and [begin, end) within that chunk's decoded bytes.
+struct ChunkPiece {
+    std::uint32_t chunk = 0;
+    std::uint32_t begin = 0;
+    std::uint32_t end = 0;
+};
+
+// Optional work a backend may take over during decompression so the host
+// does not need another pass over the decoded data.
+struct DecompressExtras {
+    // CRC32 of each piece, clamped to the chunk's actual decoded size (a
+    // piece past it covers fewer or no bytes). Pieces are sorted by chunk.
+    const std::vector<ChunkPiece> *pieces = nullptr;
+    std::vector<std::uint32_t> *crcs = nullptr;
+    // Only the sizes and CRCs are needed (verification): the decoded bytes
+    // may be left unwritten in `output`.
+    bool discardOutput = false;
+};
+
 struct BackendInfo {
-    std::string name;     // e.g. "NVIDIA GeForce RTX 3090 (nvCOMP 5.3.0)"
+    std::string name;     // e.g. "NVIDIA GeForce RTX 3090 (nvCOMP 6.1.0)"
     bool gpu = false;
     std::size_t deviceMemory = 0;
 };
@@ -120,6 +140,7 @@ class Backend {
 public:
     virtual ~Backend() = default;
     virtual BackendInfo info() const = 0;
+    virtual bool alive() const { return true; }
     virtual bool canCompress(Method method) const = 0;
     virtual bool canDecompress(Method method) const = 0;
     virtual DeflateShape deflateShape() const = 0;
@@ -155,6 +176,13 @@ public:
         return 0;
     }
 
+    // Called before decompressing batches of up to batchBytes decoded, so
+    // the backend can allocate (and load what it needs) up front.
+    virtual void prepareDecompress(Method method, std::size_t batchBytes)
+    {
+        (void)method; (void)batchBytes;
+    }
+
     // How many threads may call compress()/compressFramed() at the same time
     // to keep the device busy (GPU: upload, compression and download overlap
     // across calls).
@@ -166,6 +194,19 @@ public:
     virtual void decompress(Method method, const std::uint8_t *input, const std::vector<Span> &chunks,
                             std::uint8_t *output, const std::vector<Span> &outputs,
                             std::vector<std::size_t> &actualSizes) = 0;
+
+    // decompress() that also computes the CRC32 of pieces of the decoded
+    // chunks (the CPU backend while each chunk is still in cache, the GPU
+    // on the device). Returns false when the backend did not compute them
+    // (extras.crcs untouched, output always written).
+    virtual bool decompressChecked(Method method, const std::uint8_t *input, const std::vector<Span> &chunks,
+                                   std::uint8_t *output, const std::vector<Span> &outputs,
+                                   std::vector<std::size_t> &actualSizes, const DecompressExtras &extras)
+    {
+        (void)extras;
+        decompress(method, input, chunks, output, outputs, actualSizes);
+        return false;
+    }
 
     // Host staging memory. GPU backends return page-locked memory so
     // transfers run at full PCIe bandwidth.
@@ -209,6 +250,8 @@ std::unique_ptr<Backend> createCpuBackend(ThreadPool &pool);
 
 // Returns nullptr (and a reason) when no usable NVIDIA GPU / nvCOMP exists.
 std::unique_ptr<Backend> createGpuBackend(int device, std::string *reason = nullptr);
+// True once the GPU backend has timed out and must not run CUDA teardown.
+bool gpuHung();
 
 struct GpuStatus {
     bool available = false;

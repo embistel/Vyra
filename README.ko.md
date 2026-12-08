@@ -14,7 +14,7 @@
   - 입력할 것이 없습니다: `.7z`는 Zstd(설정 창에서 LZ4로 변경 가능), `.zip`은 Deflate, 둘 다 가장 빠른 수준입니다. 풀 때 같은 파일이 이미 있으면 한 번 묻고(모두 바꾸기 / 기존 유지 / 취소), 오류가 나면 알려 줍니다.
   - 같은 `Vyra.exe`의 이전 버전이 설치한 메뉴는 다음 실행 때 자동으로 갱신됩니다.
 - **스마트 "여기에 풀기"**: 최상위 항목이 하나면 그 자리에, 여러 개면 압축 파일 이름의 폴더를 만들어 풉니다. *폴더를 만들어 풀기*는 항상 `<이름>\` 폴더를 만듭니다.
-- **GPU·CPU 엔진**: GPU의 nvCOMP 5.3과 전 코어 CPU(zlib-ng / LZ4 / Zstd)가 같은 형식(Deflate · LZ4 · Zstd, 64 KiB 청크 단위)을 만들고, *자동*이 그 PC와 데이터에 더 빠른 쪽을 고릅니다. GPU가 없으면 모두 CPU로 처리합니다.
+- **GPU·CPU 엔진**: GPU의 nvCOMP 6.1과 전 코어 CPU(zlib-ng / LZ4 / Zstd)가 같은 형식(Deflate · LZ4 · Zstd, 64 KiB 청크 단위)을 만들고, *자동*이 그 PC와 데이터에 더 빠른 쪽을 고릅니다. GPU가 없으면 모두 CPU로 처리합니다.
 - **표준 형식 출력**
   | 만든 형식 | 열 수 있는 프로그램 |
   |---|---|
@@ -36,7 +36,7 @@
                                               └▶ GPU: 업로드 → nvCOMP → CRC32·프레이밍·패킹도 GPU에서 ─▶ 순서대로 직접 I/O 기록
 ```
 
-- **엔진 선택**: *자동*은 입력 앞부분 1 MiB를 CPU 1스레드로 압축해 전체 코어의 처리량을 추정합니다. 코어가 많은 CPU에서는 빠른 코덱(LZ4, Zstd, Deflate 수준 1)이 PCIe를 오가는 GPU보다 CPU에서 더 빠르고, 그렇지 않으면 GPU 경로를 씁니다. GPU를 쓸 때는 CUDA 시작(약 0.5초) 동안 CPU가 먼저 압축합니다(하이브리드). 256 MiB 미만 작업은 항상 CPU로 처리합니다.
+- **엔진 선택**: *자동*은 입력 앞부분 1 MiB를 CPU 1스레드로 압축해 전체 코어의 처리량을 추정합니다. 코어가 많은 CPU에서는 빠른 코덱(LZ4, Zstd, Deflate 수준 1)이 PCIe를 오가는 GPU보다 CPU에서 더 빠르고, 그렇지 않으면 GPU 경로를 씁니다. GPU를 쓸 때는 CUDA 시작(약 0.5초) 동안 CPU가 먼저 압축합니다(하이브리드. 코어가 4개 이하면 시작 동안만). 256 MiB 미만 작업은 항상 CPU로 처리합니다. 해제는 7z의 LZ4/Zstd 큰 블록이 풀면 4 GiB 이상일 때 GPU로, 그 밖은 CPU로 합니다.
 - **GPU 경로**: CUDA 스트림 3개(업로드·압축·다운로드)에 배치 최대 4개를 동시에 흘립니다. CRC32, Deflate 결합, LZ4 프레이밍, 패킹을 GPU에서 끝내고 결과를 page-locked 호스트 메모리에 바로 씁니다.
 - **입출력**: 아카이브는 직접 I/O(쓰기 4개 동시)로 기록합니다. 큰 입력 파일은 일부는 메모리 매핑, 일부는 파일 캐시 복사로 읽습니다. 둘을 섞는 편이 한쪽만 쓰는 것보다 빠릅니다.
 
@@ -47,7 +47,7 @@
 - 큰 입력은 솔리드 블록(기본 4 GiB) 단위로 나눠 7z 폴더를 만들고, zip은 ZIP64를 자동 사용합니다.
 - **gz / lz4 파일**은 파일 하나씩을 담아 원본 옆에 씁니다(`gzip -k`처럼). 출력이 이미 있거나 이미 `.gz`/`.tgz`/`.lz4`인 파일은 경고 후 건너뜁니다. `.gz`는 gzip 멤버 하나입니다: 이름(ASCII 이름일 때)과 시각, 64비트 원본 크기를 담은 extra 필드 `Vy`가 있는 헤더, 결합된 Deflate 스트림, CRC32와 크기. `.lz4`는 독립 블록과 콘텐츠 크기를 담은 LZ4 프레임 하나입니다.
 
-## 성능 (v0.2 실측)
+## 성능 (실측, 압축은 v0.2)
 
 테스트 PC: Xeon E5-2698 v3 2개(32코어, 2014년, 메모리 채널 3개만 장착), RTX 3090 (PCIe 3.0 x16), WD SN770 NVMe SSD, Windows 10.
 방법: 모든 도구가 같은 입력을 파일 캐시에서 읽어 NVMe SSD에 실제 아카이브를 씁니다. 시간은 명령 전체(프로세스 시작부터 종료까지)이며, 5라운드 교차 실행의 중앙값입니다(`7z.exe`와 `vyra-cli.exe`를 번갈아 실행해 같은 배경 부하를 받음).
@@ -81,6 +81,19 @@
 | **Vyra `.lz4`** (자동 → CPU) | **1.69–1.75 s** | **2.5–2.6 GiB/s** | 28.1% |
 
 Vyra의 gzip은 7-Zip보다 **43–49배** 빠릅니다. 7-Zip은 더 느린 Deflate 탐색으로 더 작게 만듭니다. 풀 때는 `.gz`는 직렬로 약 550 MiB/s(gzip에는 블록 색인이 없음), `.lz4`는 병렬로 해제 약 2.5 GiB/s, 파일로 풀기 약 1.4 GiB/s입니다.
+
+**같은 파일 4,043개, 2.0 GiB 폴더 풀기** (v0.3. 압축 파일은 캐시에 있고 출력은 NVMe SSD, Defender 실시간 보호 켜짐. 두 라운드 각 3회 중앙값, 도구를 번갈아 실행. 측정 중 다른 프로그램이 CPU 약 14코어를 계속 써서 한가한 PC보다 절대값이 큽니다):
+
+| 도구 / 압축 파일 | 라운드 1 | 라운드 2 |
+|---|---|---|
+| 7-Zip 26.02 `x` `.zip` / `.7z` Deflate | 25.7초 / 24.5초 | — |
+| Vyra v0.2 `.7z` Zstd | 21.2초 | 29.4초 |
+| **Vyra 0.3 `.7z` Zstd** | **3.8초** | **4.2초** |
+| Vyra 0.3 `.7z` LZ4 | 3.4초 | 4.8초 |
+| Vyra 0.3 `.zip` | 5.8초 | 6.1초 |
+
+- 시간을 쓰는 것은 디코딩이 아닙니다. 쓰지 않고 풀어서 검사만 하면 약 1.3초입니다. 이 PC에서는 파일 하나를 만드는 데 크기와 무관하게 약 2–3 ms가 들고(실시간 검사), 7-Zip은 파일을 하나씩 만듭니다. Vyra 0.3은 쓰던 핸들로 수정 시각을 넣어 다시 열지 않고, 폴더를 미리(트리 단계별로 병렬로) 만들고, 작은 파일은 디코더가 계속 진행하는 동안 쓰기 스레드 8개가 씁니다.
+- 하드 디스크로 풀기: 21.0초 → 14.6초(디스크 쓰기 속도가 상한). 탐색기 메뉴로 실행하면 여러 선택을 한 작업으로 모으는 대기 약 0.6초가 더해집니다.
 
 ## 설치
 
@@ -124,23 +137,23 @@ vyra-cli bench D:\Data                           # 디스크 제외 처리량 �
 
 ## 빌드
 
-필요: Visual Studio 2022 (C++), CUDA Toolkit 12.x/13.x, Qt 6.5+ (`msvc2022_64`), Python 3 (nvCOMP 설치·테스트용), CMake 3.24+. NVIDIA GPU는 Volta(7.0) 이상.
+필요: Visual Studio 2022 (C++), CUDA Toolkit 12.x/13.x, Qt 6.5+ (`msvc2022_64`), Python 3 (nvCOMP 설치·테스트용), CMake 3.24+. NVIDIA GPU는 Turing(7.5) 이상.
 
 ```powershell
-.\scripts\build.ps1 -InstallDependencies -Test   # nvCOMP 5.3을 .deps에 설치하고 빌드 + 테스트
+.\scripts\build.ps1 -InstallDependencies -Test   # nvCOMP 6.1을 .deps에 설치하고 빌드 + 테스트
 .\scripts\build.ps1 -Test                        # 이후 빌드
 .\scripts\build.ps1 -NoCuda -Test                # GPU 없이 CPU 전용 빌드
 .\scripts\package.ps1                            # out\Vyra-<버전>-win64.zip (Qt, nvCOMP, VC 런타임 포함)
 .\scripts\build-msi.ps1                          # out\Vyra-<버전>-x64.msi (WiX 5.0.2 자동 설치, SHA-512 확인)
 ```
 
-zlib-ng · LZ4 · Zstandard · LZMA SDK는 CMake가 자동으로 받아 정적으로 링크합니다. `nvcomp64_5.dll`은 지연 로드되므로 DLL이나 NVIDIA 드라이버가 없어도 프로그램은 CPU 모드로 실행됩니다.
+zlib-ng · LZ4 · Zstandard · LZMA SDK는 CMake가 자동으로 받아 정적으로 링크합니다. `nvcomp64_6.dll`은 지연 로드되므로 DLL이나 NVIDIA 드라이버가 없어도 프로그램은 CPU 모드로 실행됩니다.
 
 테스트: `vyra_tests`(형식 × 방식 × CPU / GPU / CPU+GPU 혼합 × 배치 크기 왕복, gz / lz4 파일별 출력과 건너뛰기 규칙, 이어 붙인 gzip, GPU 프레이밍과 Deflate 끝 비트 빠른 경로 교차 검증, Deflate 결합, 경로 안전성, 취소)와 `interop_test.py`(Python zipfile / gzip / tarfile, 표준 라이브러리만 쓰는 엄격한 LZ4 프레임 디코더, 공식 7-Zip과 양방향 호환). 자세한 구조는 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## 로드맵
 
-- **파일이 많은 압축 파일의 빠른 해제**(파일별 재열기 제거, 파일 쓰기 병렬화)와 **PC별 실측으로 자동 엔진 보정**: [docs/REDESIGN-0.3.md](docs/REDESIGN-0.3.md), [docs/PERFORMANCE-RESEARCH.md](docs/PERFORMANCE-RESEARCH.md) 참고
+- **PC별 실측으로 자동 엔진 보정**과 더 빠른 GPU 경로: [docs/REDESIGN-0.3.md](docs/REDESIGN-0.3.md), [docs/PERFORMANCE-RESEARCH.md](docs/PERFORMANCE-RESEARCH.md) 참고
 - GPU 엔진: 작업 사이에 CUDA 컨텍스트와 버퍼 유지(한 번 실행하는 작업에서 GPU의 가장 큰 불리함은 시작 비용), page-lock 비용 없이 큰 배치
 - **Intel / AMD 내장 그래픽 가속**: `Backend` 인터페이스에 Vulkan compute 또는 oneAPI/OpenCL 백엔드 추가
 - MSI·실행 파일 코드 서명, Windows 11 최상위 메뉴(IExplorerCommand, 서명된 패키지 필요)

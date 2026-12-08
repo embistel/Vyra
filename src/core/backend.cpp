@@ -109,6 +109,7 @@ std::unique_ptr<Backend> createGpuBackend(int, std::string *reason)
 }
 
 GpuStatus queryGpu() { return {false, "this build has no CUDA support"}; }
+bool gpuHung() { return false; }
 #endif
 
 std::unique_ptr<Backend> selectBackend(BackendKind kind, ThreadPool &pool, int device)

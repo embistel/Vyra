@@ -3,8 +3,9 @@
 // repeatedly, with no file I/O. GPU times include the PCIe transfers to and
 // from page-locked host memory (what the archive pipeline pays), not CUDA
 // start-up.
-// usage: vyra_backend_bench <file> [threads] [batchMiB]
+// usage: vyra_backend_bench <file> [threads] [batchMiB] [d = decompression only]
 #include "core/backend.h"
+#include "core/crc32.h"
 #include "core/threadpool.h"
 
 #include <atomic>
@@ -55,6 +56,39 @@ void benchDecompress(Method method, Backend &producer, Backend &backend, const c
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::printf("%-4s decompress %-8s %7.2f GiB/s%s\n", name, methodName(method), double(data.size()) * rounds / s / double(1u << 30),
                 correct ? "" : "  OUTPUT DIFFERS");
+
+    // Verification: CRC32 of every chunk computed by the backend, decoded
+    // bytes not needed (the GPU keeps them on the device). From 1 and 3
+    // threads at once (the GPU overlaps calls on different slots).
+    std::vector<ChunkPiece> pieces;
+    for (std::size_t i = 0; i < chunks.size(); ++i) pieces.push_back({std::uint32_t(i), 0, std::uint32_t(chunks[i].size)});
+    for (int threads : {1, 3}) {
+        std::vector<HostBuffer> outs;
+        for (int t = 0; t < threads; ++t) outs.emplace_back(backend, data.size());
+        std::atomic<bool> crcOk{true};
+        auto verify = [&](int t, int count) {
+            std::vector<std::size_t> sizes;
+            std::vector<std::uint32_t> crcs;
+            DecompressExtras extras;
+            extras.pieces = &pieces;
+            extras.crcs = &crcs;
+            extras.discardOutput = true;
+            for (int r = 0; r < count; ++r) {
+                const bool computed = backend.decompressChecked(method, input.data(), in, outs[std::size_t(t)].data(), out, sizes, extras);
+                if (r == 0 && computed && crcs.size() == chunks.size())
+                    for (std::size_t i = 0; i < chunks.size(); i += 97)
+                        if (crcs[i] != crc32Update(0, data.data() + chunks[i].offset, chunks[i].size)) crcOk = false;
+            }
+        };
+        verify(0, 1); // warm-up
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::thread> ts;
+        for (int t = 0; t < threads; ++t) ts.emplace_back(verify, t, rounds);
+        for (auto &t : ts) t.join();
+        const double sv = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("%-4s verify x%d %-8s %7.2f GiB/s%s\n", name, threads, methodName(method),
+                    double(data.size()) * rounds * threads / sv / double(1u << 30), crcOk ? "" : "  CRC DIFFERS");
+    }
 }
 } // namespace
 
@@ -71,7 +105,9 @@ int main(int argc, char **argv)
     for (std::size_t off = 0; off < data.size(); off += 65536) chunks.push_back({off, std::min<std::size_t>(65536, data.size() - off)});
 
     ThreadPool pool;
+    const bool decodeOnly = argc > 4 && std::string(argv[4]) == "d"; // 4th argument "d": skip compression
     for (Method method : {Method::LZ4, Method::Zstd, Method::Deflate}) {
+        if (decodeOnly) break;
         for (bool gpu : {true, false}) {
             std::vector<std::unique_ptr<Backend>> backends;
             for (int t = 0; t < (gpu ? threads : 1); ++t) {

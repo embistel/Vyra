@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(Vyra VERSION 0.2.0 LANGUAGES C CXX)
+project(Vyra VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -99,8 +99,13 @@ if(VYRA_WITH_CUDA)
     # references a CPU import library that it does not ship.
     find_path(NVCOMP_INCLUDE_DIR nvcomp/deflate.h HINTS "${NVCOMP_ROOT}/include" REQUIRED)
     find_library(NVCOMP_LIBRARY NAMES nvcomp HINTS "${NVCOMP_ROOT}/lib" "${NVCOMP_ROOT}/lib64" REQUIRED)
+    # The DLL name carries the major version (nvcomp64_5.dll, nvcomp64_6.dll).
+    file(STRINGS "${NVCOMP_INCLUDE_DIR}/nvcomp/version.h" NVCOMP_MAJOR_LINE REGEX "#define NVCOMP_VER_MAJOR ")
+    string(REGEX REPLACE ".*NVCOMP_VER_MAJOR +([0-9]+).*" "\\1" NVCOMP_VERSION_MAJOR "${NVCOMP_MAJOR_LINE}")
+    set(NVCOMP_DLL_NAME "nvcomp64_${NVCOMP_VERSION_MAJOR}.dll")
     if(WIN32)
-        find_file(NVCOMP_RUNTIME nvcomp64_5.dll HINTS "${NVCOMP_ROOT}/bin" REQUIRED)
+        unset(NVCOMP_RUNTIME CACHE)
+        find_file(NVCOMP_RUNTIME ${NVCOMP_DLL_NAME} HINTS "${NVCOMP_ROOT}/bin" NO_DEFAULT_PATH REQUIRED)
     else()
         set(NVCOMP_RUNTIME "${NVCOMP_LIBRARY}")
     endif()
@@ -143,12 +148,12 @@ target_include_directories(vyra_core PRIVATE ${zstd_SOURCE_DIR}/lib ${lz4_SOURCE
 target_compile_definitions(vyra_core PUBLIC VYRA_VERSION="${PROJECT_VERSION}")
 if(VYRA_WITH_CUDA)
     target_sources(vyra_core PRIVATE src/core/gpubackend.cu)
-    target_compile_definitions(vyra_core PUBLIC VYRA_HAVE_CUDA=1)
+    target_compile_definitions(vyra_core PUBLIC VYRA_HAVE_CUDA=1 PRIVATE VYRA_NVCOMP_DLL="${NVCOMP_DLL_NAME}")
     target_link_libraries(vyra_core PRIVATE CUDA::cudart_static vyra_nvcomp)
     if(MSVC)
         target_compile_options(vyra_core PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/W3>)
         # Load nvCOMP lazily so the app still starts (CPU mode) when the DLL is absent.
-        target_link_options(vyra_core INTERFACE /DELAYLOAD:nvcomp64_5.dll)
+        target_link_options(vyra_core INTERFACE /DELAYLOAD:${NVCOMP_DLL_NAME})
         target_link_libraries(vyra_core PUBLIC delayimp)
     endif()
 endif()

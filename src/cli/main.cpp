@@ -299,19 +299,27 @@ int main(int argc, char **argv)
         // Everything is written and closed by now. Skipping the orderly
         // teardown (CUDA context, page-locked buffers, DLL detach) saves a
         // few hundred milliseconds per run; the OS reclaims it all.
-        // (VYRA_CLEAN_EXIT keeps the orderly exit, e.g. for profilers.)
+        // (VYRA_CLEAN_EXIT keeps the orderly exit, unless a hung GPU kernel
+        // would block CUDA teardown.)
         std::cout.flush();
         std::fflush(stdout);
         std::fflush(stderr);
         profileMark("exit");
-        if (GetEnvironmentVariableW(L"VYRA_CLEAN_EXIT", nullptr, 0) == 0) TerminateProcess(GetCurrentProcess(), UINT(rc));
+        if (gpuHung() || GetEnvironmentVariableW(L"VYRA_CLEAN_EXIT", nullptr, 0) == 0)
+            TerminateProcess(GetCurrentProcess(), UINT(rc));
 #endif
         return rc;
     } catch (const Cancelled &) {
         std::cerr << "Cancelled.\n";
+#ifdef _WIN32
+        if (gpuHung()) TerminateProcess(GetCurrentProcess(), 3);
+#endif
         return 3;
     } catch (const std::exception &e) {
         std::cerr << "ERROR: " << e.what() << '\n';
+#ifdef _WIN32
+        if (gpuHung()) TerminateProcess(GetCurrentProcess(), 1);
+#endif
         return 1;
     }
 }

@@ -10,7 +10,8 @@ $ErrorActionPreference = 'Stop'
 $projectDir = Split-Path $PSScriptRoot -Parent
 if ($InstallDependencies -and -not $NoCuda) {
     # nvCOMP is distributed as a pip wheel; install into the project-local .deps folder only.
-    & python -m pip install --target "$projectDir\.deps" --no-deps nvidia-libnvcomp-cu13==5.3.0.16
+    # --upgrade replaces an older nvCOMP already there (pip --target skips existing folders otherwise).
+    & python -m pip install --target "$projectDir\.deps" --no-deps --upgrade nvidia-libnvcomp-cu13==6.1.0.15
     if ($LASTEXITCODE -ne 0) { throw 'nvCOMP installation failed' }
 }
 if (-not $QtRoot) {
@@ -30,7 +31,11 @@ Enter-VsDevShell -VsInstallPath $vsRoot -SkipAutomaticLocation -DevCmdArguments 
 $cmakeBin = "$vsRoot\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 $ninjaExe = "$vsRoot\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 $buildDir = Join-Path $projectDir $BuildDirectory
-$cudaArgs = if ($NoCuda) { @('-DVYRA_WITH_CUDA=OFF') } else { @("-DCMAKE_CUDA_ARCHITECTURES=$Architecture") }
+# Both modes are passed, so a build folder does not keep VYRA_WITH_CUDA=OFF
+# from an earlier -NoCuda build in it. @( ) keeps an array: a one-element
+# result would become a string, and splatting a string passes one argument
+# per character.
+$cudaArgs = @(if ($NoCuda) { '-DVYRA_WITH_CUDA=OFF' } else { '-DVYRA_WITH_CUDA=ON', "-DCMAKE_CUDA_ARCHITECTURES=$Architecture" })
 & "$cmakeBin\cmake.exe" -S $projectDir -B $buildDir -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninjaExe" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$QtRoot" -DBUILD_TESTING=ON @cudaArgs
 if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
 & "$cmakeBin\cmake.exe" --build $buildDir --parallel

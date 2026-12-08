@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <future>
 #include <optional>
 #include <set>
@@ -32,6 +33,14 @@ namespace {
 using Clock = std::chrono::steady_clock;
 // Reads are split into pieces so a batch keeps every I/O thread busy.
 constexpr std::size_t kReadPiece = 4u << 20;
+// Auto decodes a 7z on the GPU when its big LZ4/Zstd blocks hold at least
+// this much. CUDA start-up (about 0.6 s) makes small archives slower (2 GiB:
+// CPU faster); the GPU tested 1.27x faster than 32 CPU cores at 5.6 GiB and
+// 1.7x at 16 GiB, and extracting to an NVMe SSD it was no slower. Before the
+// header is read the GPU starts on the off chance for archive files of 30%
+// of this (about Zstd's ratio); when the CPU is chosen after all that costs
+// about 0.07 s.
+constexpr std::uint64_t kAutoGpuDecodeBytes = std::uint64_t(4) << 30;
 
 std::string lowerAscii(std::string s)
 {
@@ -370,6 +379,213 @@ private:
     Backend *m_registered = nullptr;
 };
 
+// Reads byte ranges of a file (the big 7z blocks, in decoding order) ahead
+// of their consumer: blocks in order, each read in parts by several threads
+// (one handle each), into plain pages with headroom in front
+// (StreamDecoder::feedShared). Reading starts at once, before the decode
+// backend exists (CUDA start-up overlaps it), goes on into the next range
+// while one is decoded, and runs up to `maxBlocks` blocks ahead. A block's
+// memory is reused once the last holder of the returned pointer lets go;
+// the memory stays registered with the backend until the reader goes.
+class BlockReader {
+public:
+    static constexpr std::size_t kHeadroom = std::size_t(4) << 20;
+    struct Block {
+        std::uint8_t *data = nullptr; // kHeadroom writable bytes in front
+        std::size_t size = 0;
+        InputBuffer *memory = nullptr;
+    };
+
+    struct Range {
+        std::uint64_t offset = 0, size = 0;
+    };
+    BlockReader(const fs::path &path, const std::vector<Range> &ranges, std::size_t blockBytes, std::size_t maxBlocks, int threads)
+        : m_state(std::make_shared<State>())
+    {
+        State &st = *m_state;
+        st.blockBytes = blockBytes;
+        st.partBytes = std::max<std::size_t>(blockBytes / std::size_t(std::max(threads, 1)), std::size_t(1) << 20);
+        st.partsPerBlock = (blockBytes + st.partBytes - 1) / st.partBytes;
+        // The decoder holds a few blocks (its jobs in flight) while it waits
+        // for the next one: there must be memory for that one too.
+        st.maxBlocks = std::max<std::size_t>(maxBlocks, 8);
+        for (std::size_t r = 0; r < ranges.size(); ++r) {
+            for (std::uint64_t begin = 0; begin < ranges[r].size; begin += blockBytes) {
+                Slot slot;
+                slot.range = r;
+                slot.offset = ranges[r].offset + begin;
+                slot.size = std::size_t(std::min<std::uint64_t>(blockBytes, ranges[r].size - begin));
+                slot.partsLeft = (slot.size + st.partBytes - 1) / st.partBytes;
+                st.slots.push_back(std::move(slot));
+            }
+        }
+        st.totalParts = st.slots.size() * st.partsPerBlock;
+        for (int t = 0; t < threads; ++t) m_threads.emplace_back([this, path] { work(path); });
+    }
+    ~BlockReader()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            m_state->stop = true;
+        }
+        m_state->changed.notify_all();
+        for (auto &t : m_threads) t.join();
+        const State &st = *m_state;
+        if (std::getenv("VYRA_PROFILE"))
+            std::fprintf(stderr, "[profile] read-ahead: %zu blocks, %zu buffers of %zu MiB, parts read in %.3fs thread time (%zu parts), "
+                                 "readers waited %.3fs for memory\n",
+                         st.slots.size(), st.created, (kHeadroom + st.blockBytes) >> 20, st.readUs / 1e6, st.partsRead, st.memoryWaitUs / 1e6);
+    }
+    BlockReader(const BlockReader &) = delete;
+    BlockReader &operator=(const BlockReader &) = delete;
+
+    // The next block of `range` (waits for it); null after its last one.
+    // Blocks of earlier ranges still unread by the consumer (a block that
+    // failed or was skipped) are dropped.
+    std::shared_ptr<Block> next(std::size_t range)
+    {
+        State &st = *m_state;
+        std::unique_lock<std::mutex> lock(st.mutex);
+        while (m_next < st.slots.size() && st.slots[m_next].range < range) {
+            Slot &skipped = st.slots[m_next];
+            st.changed.wait(lock, [&] { return skipped.partsLeft == 0; }); // its parts write into the memory
+            st.free.push_back(skipped.memory);
+            ++m_next;
+            st.changed.notify_all();
+        }
+        if (m_next >= st.slots.size() || st.slots[m_next].range != range) return nullptr;
+        Slot &slot = st.slots[m_next];
+        st.changed.wait(lock, [&] { return slot.partsLeft == 0; }); // failed parts count down too
+        if (!slot.error.empty()) throw Error(slot.error);
+        ++m_next;
+        InputBuffer *memory = slot.memory;
+        std::shared_ptr<State> state = m_state;
+        auto *block = new Block{memory->data() + kHeadroom, slot.size, memory};
+        return std::shared_ptr<Block>(block, [state](Block *b) {
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->free.push_back(b->memory); // most recently used first: its pages are warm
+            }
+            state->changed.notify_all();
+            delete b;
+        });
+    }
+
+private:
+    struct Slot {
+        std::size_t range = 0;
+        std::uint64_t offset = 0; // in the file
+        std::size_t size = 0, partsLeft = 0;
+        InputBuffer *memory = nullptr;
+        std::string error;
+    };
+    struct State {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::size_t blockBytes = 0, partBytes = 0, partsPerBlock = 0, maxBlocks = 0, totalParts = 0, nextPart = 0;
+        std::vector<Slot> slots;
+        std::vector<std::unique_ptr<InputBuffer>> buffers;
+        std::vector<InputBuffer *> free;
+        bool stop = false;
+        // VYRA_PROFILE
+        std::size_t created = 0, partsRead = 0;
+        std::int64_t readUs = 0, memoryWaitUs = 0;
+    };
+
+    // Parts are taken in file order, and a block's memory when its first part
+    // is: the block the consumer waits for is never starved by later ones.
+    void work(const fs::path &path)
+    {
+        State &st = *m_state;
+        std::unique_ptr<ReadHandle> handle;
+        try {
+            handle = std::make_unique<ReadHandle>(path);
+        } catch (const std::exception &) {
+        }
+        for (;;) {
+            std::size_t part = 0;
+            InputBuffer *memory = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(st.mutex);
+                const auto waitStart = std::chrono::steady_clock::now();
+                st.changed.wait(lock, [&] {
+                    if (st.stop || st.nextPart >= st.totalParts) return true;
+                    return st.nextPart % st.partsPerBlock != 0 || !st.free.empty() || st.buffers.size() < st.maxBlocks;
+                });
+                if (st.stop) return;
+                if (st.nextPart >= st.totalParts) break;
+                st.memoryWaitUs += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - waitStart).count();
+                part = st.nextPart++;
+                Slot &slot = st.slots[part / st.partsPerBlock];
+                if (part % st.partsPerBlock == 0) {
+                    if (!st.free.empty()) {
+                        slot.memory = st.free.back();
+                        st.free.pop_back();
+                    } else {
+                        st.buffers.push_back(std::make_unique<InputBuffer>(kHeadroom + st.blockBytes));
+                        slot.memory = st.buffers.back().get();
+                        ++st.created;
+                    }
+                }
+                memory = slot.memory;
+            }
+            const std::size_t block = part / st.partsPerBlock;
+            const std::size_t begin = (part % st.partsPerBlock) * st.partBytes;
+            Slot &slot = st.slots[block];
+            const std::size_t length = begin < slot.size ? std::min(st.partBytes, slot.size - begin) : 0;
+            std::string error;
+            const auto readStart = std::chrono::steady_clock::now();
+            if (length) {
+                if (!handle) {
+                    error = "cannot open file: " + utf8FromPath(path);
+                } else {
+                    try {
+                        if (handle->readAt(slot.offset + begin, memory->data() + kHeadroom + begin, length) != length)
+                            error = "unexpected end of file: " + utf8FromPath(path);
+                    } catch (const std::exception &ex) {
+                        error = ex.what();
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(st.mutex);
+                if (length) {
+                    st.readUs += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - readStart).count();
+                    ++st.partsRead;
+                }
+                if (!error.empty() && slot.error.empty()) slot.error = error;
+                if (length && slot.partsLeft && --slot.partsLeft == 0 && block + 1 == st.slots.size()) profileMark("read-ahead done");
+            }
+            st.changed.notify_all();
+        }
+        // Everything is read: memory that comes back is released now, by
+        // these otherwise idle threads while the last blocks decode, rather
+        // than all at the end (unregistering and freeing a 64 MiB block
+        // takes about 20 ms).
+        for (;;) {
+            std::unique_ptr<InputBuffer> victim;
+            {
+                std::unique_lock<std::mutex> lock(st.mutex);
+                st.changed.wait(lock, [&] { return st.stop || !st.free.empty(); });
+                if (st.stop) return;
+                InputBuffer *p = st.free.back();
+                st.free.pop_back();
+                for (auto &b : st.buffers)
+                    if (b.get() == p) {
+                        victim = std::move(b);
+                        b = std::move(st.buffers.back());
+                        st.buffers.pop_back();
+                        break;
+                    }
+            }
+        }
+    }
+
+    std::shared_ptr<State> m_state;
+    std::size_t m_next = 0; // consumer side
+    std::vector<std::thread> m_threads;
+};
+
 void computeSegmentCrcs(Batch &b, ThreadPool &pool)
 {
     CrcPieces p;
@@ -652,10 +868,13 @@ private:
         }
     }
 
-    static int hybridMode()
+    int hybridMode() const
     {
         if (const char *e = std::getenv("VYRA_HYBRID")) return std::clamp(std::atoi(e), 0, 3);
-        return 2;
+        // With few cores a CPU codec worker takes them from the readers: on
+        // 4 cores the GPU alone was 2-18% faster (16 GiB of LZ4 / Zstd /
+        // Deflate), so there the CPU only bridges CUDA start-up.
+        return m_pool.size() <= 4 ? 1 : 2;
     }
 
     void sizeBatches()
@@ -841,6 +1060,55 @@ private:
         std::size_t chunkOpen = 0;
         bool pendingStart = false;
         int current = -1;
+        // LZ4: a batch ends on the chunk grid of the stream it holds, so
+        // every block of a frame but its last decodes to the full chunk size
+        // (decoders can then place CRC pieces ahead; see ChunkedDecoder).
+        const bool gridBatches = m_options.method == Method::LZ4;
+        auto batchEnd = [&] {
+            const std::size_t whole = gridBatches ? (m_batchSize - chunkOpen) / m_chunkSize * m_chunkSize : 0;
+            return whole ? chunkOpen + whole : m_batchSize; // batches smaller than a chunk: as before
+        };
+        std::size_t limit = batchEnd();
+        // Copied reads (GPU jobs) run two batches at once, so the I/O threads
+        // go on with the next batch while the last pieces of one finish.
+        // Batches then reach the read queue out of order (the writer restores
+        // it). Mapped CPU batches keep one at a time.
+        BlockingQueue<std::unique_ptr<Batch>> toRead{1};
+        std::vector<std::thread> lanes;
+        struct Lanes {
+            BlockingQueue<std::unique_ptr<Batch>> &queue;
+            std::vector<std::thread> &threads;
+            ~Lanes()
+            {
+                queue.close();
+                for (auto &t : threads) t.join();
+            }
+        } joinLanes{toRead, lanes};
+        if (!m_mapInputs)
+            for (int k = 0; k < 2; ++k)
+                lanes.emplace_back([this, &toRead] {
+                    raiseThreadPriority();
+                    try {
+                        while (auto next = toRead.pop()) {
+                            executeReads(**next);
+                            if (m_timeline) (*next)->stamps[1] = processUptime();
+                            if (!m_readQueue.push(std::move(*next))) throw Cancelled();
+                        }
+                    } catch (...) {
+                        fail(std::current_exception());
+                        toRead.close(); // the planner must not wait for this lane
+                    }
+                });
+        auto dispatch = [&](std::unique_ptr<Batch> b) {
+            if (m_timeline) b->stamps[0] = processUptime();
+            if (!lanes.empty()) {
+                if (!toRead.push(std::move(b))) throw Cancelled();
+                return;
+            }
+            executeReads(*b);
+            if (m_timeline) b->stamps[1] = processUptime();
+            if (!m_readQueue.push(std::move(b))) throw Cancelled();
+        };
         auto pushChunk = [&](std::size_t offset, std::size_t size, bool end) {
             batch->chunks.push_back({offset, size});
             batch->streamStart.push_back(pendingStart && m_options.format != Format::Lz4 ? 1 : 0);
@@ -858,13 +1126,11 @@ private:
             }
         };
         auto submit = [&] {
-            if (m_timeline) batch->stamps[0] = processUptime();
-            executeReads(*batch);
-            if (m_timeline) batch->stamps[1] = processUptime();
-            if (!m_readQueue.push(std::move(batch))) throw Cancelled();
+            dispatch(std::move(batch));
             batch = newBatch();
             batch->sequence = ++sequence;
             chunkOpen = 0;
+            limit = batchEnd();
         };
         for (std::size_t i = 0; i < m_items.size(); ++i) {
             m_state.checkCancel();
@@ -875,20 +1141,21 @@ private:
             }
             if (item.stream != current) {
                 if (current >= 0) closeChunk(true);
-                if (m_batchSize - batch->used < 4096 + 256) submit();
+                if (batch->used && m_batchSize - batch->used < (gridBatches ? m_chunkSize : 4096) + 256) submit();
                 batch->used = std::min(m_batchSize, (batch->used + 255) & ~std::size_t(255));
                 chunkOpen = batch->used;
+                limit = batchEnd();
                 current = item.stream;
                 pendingStart = true;
             }
             std::uint64_t remaining = item.size;
             bool first = true;
             while (remaining) {
-                if (batch->used >= m_batchSize) {
+                if (batch->used >= limit) {
                     closeChunk(false);
                     submit();
                 }
-                const std::size_t n = std::size_t(std::min<std::uint64_t>({remaining, m_batchSize - batch->used, kReadPiece}));
+                const std::size_t n = std::size_t(std::min<std::uint64_t>({remaining, limit - batch->used, kReadPiece}));
                 // Reads are only planned here and run in parallel at submit
                 // time: overlapping opens and copies matters for many small files.
                 batch->reads.push_back({i, item.size - remaining, batch->used, n});
@@ -908,8 +1175,7 @@ private:
             }
         }
         if (current >= 0) closeChunk(true);
-        executeReads(*batch);
-        if (!m_readQueue.push(std::move(batch))) throw Cancelled();
+        dispatch(std::move(batch));
     }
 
     // A batch that is one contiguous range of one file can use the file
@@ -1395,6 +1661,7 @@ class LockedBackend final : public Backend {
 public:
     LockedBackend(Backend &inner, std::mutex &mutex) : m_inner(inner), m_mutex(mutex) {}
     BackendInfo info() const override { return m_inner.info(); }
+    bool alive() const override { return m_inner.alive(); }
     bool canCompress(Method m) const override { return m_inner.canCompress(m); }
     bool canDecompress(Method m) const override { return m_inner.canDecompress(m); }
     DeflateShape deflateShape() const override { return m_inner.deflateShape(); }
@@ -1408,6 +1675,17 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_inner.decompress(method, input, chunks, output, outputs, actual);
+    }
+    void prepareDecompress(Method method, std::size_t batchBytes) override
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_inner.prepareDecompress(method, batchBytes);
+    }
+    bool decompressChecked(Method method, const std::uint8_t *input, const std::vector<Span> &chunks, std::uint8_t *output,
+                           const std::vector<Span> &outputs, std::vector<std::size_t> &actual, const DecompressExtras &extras) override
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_inner.decompressChecked(method, input, chunks, output, outputs, actual, extras);
     }
     void *allocateHost(std::size_t bytes) override { return m_inner.allocateHost(bytes); }
     void freeHost(void *p) override { m_inner.freeHost(p); }
@@ -1535,21 +1813,35 @@ bool selected(const std::string &path, const std::vector<std::string> &selection
     return false;
 }
 
+// Opens an extracted file for writing. Its folder normally exists already
+// (Extractor::createFolders), so the first open nearly always succeeds and
+// costs no extra file system round trip. Otherwise the folder is created, or
+// a read-only / hidden file from an earlier extraction is made writable, and
+// the open is tried once more.
+void createOutput(OutFile &out, const fs::path &target, bool direct)
+{
+    try {
+        out.create(target, direct);
+        return;
+    } catch (const std::exception &) {
+        std::error_code ec;
+        fs::create_directories(target.parent_path(), ec);
+        makeOverwritable(target);
+    }
+    out.create(target, direct);
+}
+
+FileMetadata metadataOf(const Entry &e) { return {e.mtime, e.attributes, e.hasAttributes}; }
+
 // Writes one extracted file: CRC check, size check and metadata.
 class FileSink {
 public:
     // checkSize: entry.size is exact (false for gzip members of unknown total
     // size); direct: unbuffered writes for big outputs.
     FileSink(const Entry &entry, const fs::path &target, bool write, bool checkSize = true, bool direct = false)
-        : m_entry(entry), m_target(target), m_write(write), m_checkSize(checkSize)
+        : m_entry(entry), m_write(write), m_checkSize(checkSize)
     {
-        if (m_write) {
-            std::error_code ec;
-            fs::create_directories(target.parent_path(), ec);
-            // Read-only files from an earlier extraction would block the overwrite.
-            if (fs::exists(target, ec)) fs::permissions(target, fs::perms::owner_write, fs::perm_options::add, ec);
-            m_out.create(target, direct);
-        }
+        if (m_write) createOutput(m_out, target, direct);
     }
     void write(const std::uint8_t *p, std::size_t n)
     {
@@ -1557,12 +1849,25 @@ public:
         m_size += n;
         if (m_write) m_out.write(p, n);
     }
+    // Bytes whose CRC32 the decoder already computed; p may be null when
+    // nothing is written (verification).
+    void writeChecked(const std::uint8_t *p, std::size_t n, std::uint32_t crc)
+    {
+        if (m_entry.hasCrc) m_crc = crc32Combine(m_crc, crc, n);
+        m_size += n;
+        if (m_write) m_out.write(p, n);
+    }
+    // A file that fails its checks is kept (like 7-Zip) but gets no metadata.
     void finish()
     {
-        if (m_write) m_out.close();
-        if (m_checkSize && m_size != m_entry.size) throw Error("size mismatch");
-        if (m_entry.hasCrc && m_crc != m_entry.crc) throw Error("CRC mismatch (data is corrupt)");
-        if (m_write) applyFileMetadata(m_target, m_entry.mtime, m_entry.attributes, m_entry.hasAttributes);
+        const bool sizeOk = !m_checkSize || m_size == m_entry.size;
+        const bool crcOk = !m_entry.hasCrc || m_crc == m_entry.crc;
+        if (m_write) {
+            const FileMetadata metadata = metadataOf(m_entry);
+            m_out.close(sizeOk && crcOk ? &metadata : nullptr);
+        }
+        if (!sizeOk) throw Error("size mismatch");
+        if (!crcOk) throw Error("CRC mismatch (data is corrupt)");
     }
     void abandon()
     {
@@ -1572,12 +1877,131 @@ public:
 
 private:
     const Entry &m_entry;
-    fs::path m_target;
     bool m_write;
     bool m_checkSize;
     OutFile m_out;
     std::uint32_t m_crc = 0;
     std::uint64_t m_size = 0;
+};
+
+// Background writers for extracted files. Creating, writing and closing a
+// file costs about as much for a few bytes as for a megabyte (file system
+// and real-time scanning work per file), so with one writer an archive of
+// small files is bound by that cost (a 7z block decodes as one stream).
+// Small files are collected in memory and written by several threads while
+// decoding goes on. Memory held by queued and running jobs is bounded.
+class FileWriters {
+public:
+    static constexpr std::size_t kMaxFileSize = std::size_t(16) << 20; // bigger files stream from the decoder
+    static constexpr std::size_t kMaxQueuedBytes = std::size_t(256) << 20;
+
+    // VYRA_WRITERS overrides the thread count; 0 writes from the decoder.
+    static int threadCount()
+    {
+        if (const char *v = std::getenv("VYRA_WRITERS")) return std::clamp(std::atoi(v), 0, 64);
+        return 8;
+    }
+
+    explicit FileWriters(int threads)
+    {
+        for (int i = 0; i < threads; ++i) m_threads.emplace_back([this] { work(); });
+    }
+    // Jobs not started yet are dropped (cancel or error); running ones finish.
+    ~FileWriters()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop = true;
+            m_jobs.clear();
+        }
+        m_changed.notify_all();
+        for (auto &t : m_threads) t.join();
+    }
+    // Waits while the queue holds too much memory. job must not throw.
+    void submit(std::size_t bytes, std::function<void()> job)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_changed.wait(lock, [&] { return m_bytes == 0 || m_bytes + bytes <= kMaxQueuedBytes; });
+        m_bytes += bytes;
+        m_jobs.push_back({bytes, std::move(job)});
+        m_changed.notify_all();
+    }
+    // Returns once every submitted job has finished.
+    void wait()
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_changed.wait(lock, [&] { return m_jobs.empty() && m_running == 0; });
+    }
+
+private:
+    struct Job {
+        std::size_t bytes;
+        std::function<void()> run;
+    };
+
+    void work()
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        for (;;) {
+            m_changed.wait(lock, [&] { return m_stop || !m_jobs.empty(); });
+            if (m_stop) return;
+            Job job = std::move(m_jobs.front());
+            m_jobs.pop_front();
+            ++m_running;
+            lock.unlock();
+            try {
+                job.run();
+            } catch (...) {
+            }
+            job.run = nullptr; // frees the file's data before the memory is counted free
+            lock.lock();
+            --m_running;
+            m_bytes -= job.bytes;
+            m_changed.notify_all();
+        }
+    }
+
+    std::vector<std::thread> m_threads;
+    std::deque<Job> m_jobs;
+    std::mutex m_mutex;
+    std::condition_variable m_changed;
+    std::size_t m_bytes = 0;
+    int m_running = 0;
+    bool m_stop = false;
+};
+
+// Lets at most `limit` small zip entries be written at once (a counting
+// semaphore; C++17 has none).
+class SmallFileGate {
+public:
+    explicit SmallFileGate(int limit) : m_free(limit) {}
+    class Hold {
+    public:
+        explicit Hold(SmallFileGate &gate) : m_gate(gate)
+        {
+            std::unique_lock<std::mutex> lock(gate.m_mutex);
+            gate.m_changed.wait(lock, [&] { return gate.m_free > 0; });
+            --gate.m_free;
+        }
+        ~Hold()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_gate.m_mutex);
+                ++m_gate.m_free;
+            }
+            m_gate.m_changed.notify_one();
+        }
+        Hold(const Hold &) = delete;
+        Hold &operator=(const Hold &) = delete;
+
+    private:
+        SmallFileGate &m_gate;
+    };
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_changed;
+    int m_free;
 };
 
 class Extractor {
@@ -1590,12 +2014,18 @@ public:
         OperationResult result;
         m_state.phase = int(m_options.testOnly ? Phase::Testing : Phase::Extracting);
         result.seconds = runWithProgress(m_state, progress, [&] {
+            profileMark("extract start");
             switch (const Format format = detectFormat(m_archive)) {
             case Format::Zip: extractZip(); break;
             case Format::SevenZip: extractSevenZ(); break;
             default: extractSingleFile(format); break;
             }
+            profileMark("files written");
             finishDirectories();
+            profileMark("folder times set");
+            if (std::getenv("VYRA_PROFILE"))
+                std::fprintf(stderr, "[profile] archive reads %.3fs, decode+consume %.3fs (of which streamed-file writes/CRC %.3fs), waits for queued writes %.3fs\n",
+                             m_readTime.seconds(), m_feedTime.seconds(), m_sinkTime.seconds(), m_queueWait.seconds());
         });
         result.inputBytes = m_state.bytesDone;
         result.files = m_state.filesDone;
@@ -1611,11 +2041,10 @@ private:
         m_warnings.push_back(message);
     }
 
-    // Auto decodes on the CPU. The GPU decoder works (--gpu), but Vyra's GPU
-    // extraction does not overlap decoding, transfers and writing yet, so end
-    // to end it measured slower than all-core CPU decoding (a 4.45 GiB .lz4:
-    // 1.0-1.15 vs 1.6-1.9 GiB/s) although the GPU decodes about 5 GiB/s in
-    // memory. Revisit once that path is pipelined.
+    // Outside 7z (extractSevenZ decides with m_gpuDecode), Auto decodes on
+    // the CPU: a .lz4 file is decoded without the 7z read-ahead pipeline,
+    // where the GPU measured slower than all CPU cores (a 4.45 GiB .lz4:
+    // 1.0-1.15 vs 1.6-1.9 GiB/s).
     BackendKind decodeBackend() const { return m_options.backend == BackendKind::Gpu ? BackendKind::Gpu : BackendKind::Cpu; }
 
     fs::path target(const std::string &archivePath)
@@ -1635,6 +2064,68 @@ private:
         m_directories.push_back({dir, e.mtime});
     }
 
+    // The folders of the files to extract, each created once up front: a
+    // check per file costs a file system round trip, and archives hold far
+    // fewer folders than files. Creating a folder costs about as much as
+    // creating a file (milliseconds with real-time scanning), so each level
+    // of the tree is created by several threads, parents before children.
+    // Returns false when two entries name the same file (later updates
+    // appended to an archive), which must then be written in archive order.
+    template <class Files>
+    bool createFolders(const Files &files)
+    {
+        if (m_options.testOnly) return true;
+        std::set<fs::path::string_type> folders, seen;
+        bool unique = true;
+        for (const Entry *e : files) {
+            const fs::path file = target(e->path);
+            if (file.empty()) continue;
+            // Every level below the destination, so each level only needs its parent.
+            for (fs::path dir = file.parent_path(); dir.native().size() > m_destination.native().size(); dir = dir.parent_path())
+                if (!folders.insert(dir.native()).second) break;
+            unique &= seen.insert(pathKey(file)).second;
+        }
+        std::error_code ec;
+        fs::create_directories(m_destination, ec);
+        std::map<std::size_t, std::vector<fs::path>> levels; // by depth below the destination
+        for (const auto &folder : folders) {
+            fs::path dir(folder);
+            levels[std::size_t(std::distance(dir.begin(), dir.end()))].push_back(std::move(dir));
+        }
+        const std::size_t threads = std::size_t(std::max(1, FileWriters::threadCount()));
+        for (auto &level : levels) {
+            const std::vector<fs::path> &dirs = level.second; // not a structured binding: C++17 lambdas cannot capture one
+            const std::size_t slices = std::min(threads, dirs.size());
+            m_pool.parallelFor(slices, [&](std::size_t s) {
+                std::error_code e;
+                for (std::size_t i = s; i < dirs.size(); i += slices) fs::create_directory(dirs[i], e); // failures surface per file
+            });
+        }
+        return unique;
+    }
+
+    // Queues a small file decoded into memory (FileWriters). Its bytes count
+    // as done once written, so the progress bar does not run ahead.
+    // knownCrc: the decoder computed it already.
+    void writeLater(FileWriters &writers, const Entry &entry, fs::path out, std::vector<std::uint8_t> data,
+                    std::optional<std::uint32_t> knownCrc = std::nullopt)
+    {
+        const std::size_t size = data.size();
+        StageTimer::Scope waited{m_queueWait};
+        writers.submit(size, [this, entry, out = std::move(out), data = std::move(data), knownCrc] {
+            if (m_state.cancel) return; // queued files are dropped; extractSevenZ reports the cancel
+            try {
+                const bool crcOk = !entry.hasCrc || (knownCrc ? *knownCrc : crc32(data.data(), data.size())) == entry.crc;
+                writeWholeFile(out, data.data(), data.size(), crcOk ? metadataOf(entry) : FileMetadata{});
+                if (!crcOk) warn(entry.path + ": CRC mismatch (data is corrupt)");
+            } catch (const std::exception &ex) {
+                warn(entry.path + ": " + ex.what());
+            }
+            m_state.bytesDone += data.size();
+            ++m_state.filesDone;
+        });
+    }
+
     // Returns false when the entry must be skipped (unsafe path, keep existing).
     bool prepareFile(const Entry &e, fs::path &out)
     {
@@ -1651,8 +2142,10 @@ private:
         // Deepest first, so setting a child's time does not touch the parent afterwards.
         std::sort(m_directories.begin(), m_directories.end(),
                   [](auto &a, auto &b) { return a.first.native().size() > b.first.native().size(); });
+        // hasAttributes: the directory bit is what lets a folder be opened
+        // for its time; no other attribute is changed.
         for (auto &d : m_directories)
-            if (d.second) applyFileMetadata(d.first, d.second, 0x10, false);
+            if (d.second) applyFileMetadata(d.first, d.second, 0x10, true);
     }
 
     void extractZip()
@@ -1671,33 +2164,68 @@ private:
             m_state.bytesTotal += e.size;
             ++m_state.filesTotal;
         }
+        // The same path twice: one at a time, in archive order (the later
+        // copy wins, or the earlier one with keep-existing).
+        const bool unique = createFolders(files);
         // Largest first keeps all threads busy until the end.
-        std::stable_sort(files.begin(), files.end(), [](auto *a, auto *b) { return a->packedSize > b->packedSize; });
-        m_pool.parallelFor(files.size(), [&](std::size_t i) {
+        if (unique) std::stable_sort(files.begin(), files.end(), [](auto *a, auto *b) { return a->packedSize > b->packedSize; });
+        // Big entries decode on every thread; small ones are bound by the
+        // per-file cost of creating files, where more than a few writers at
+        // once only contend (see FileWriters).
+        SmallFileGate gate(std::max(1, FileWriters::threadCount()));
+        auto one = [&](std::size_t i) {
             m_state.checkCancel();
             const ZipEntry &e = *files[i];
             try {
-                extractZipEntry(reader, e);
+                extractZipEntry(reader, e, gate);
             } catch (const Cancelled &) {
                 throw;
             } catch (const std::exception &ex) {
                 warn(e.path + ": " + ex.what());
             }
             ++m_state.filesDone;
-        });
+        };
+        if (unique) m_pool.parallelFor(files.size(), one);
+        else for (std::size_t i = 0; i < files.size(); ++i) one(i);
     }
 
-    void extractZipEntry(const ZipReader &reader, const ZipEntry &e)
+    void extractZipEntry(const ZipReader &reader, const ZipEntry &e, SmallFileGate &gate)
     {
         if (e.encrypted) throw Error("encrypted entries are not supported");
         if (!e.supported) throw Error(std::string("unsupported compression method ") + std::to_string(e.methodCode));
         fs::path out;
         if (!prepareFile(e, out)) return;
         m_state.setItem(e.path);
+        const bool small = !m_options.testOnly && e.size <= FileWriters::kMaxFileSize;
+        std::optional<SmallFileGate::Hold> hold;
+        if (small) hold.emplace(gate);
         InFile in(reader.path());
         const std::uint64_t offset = reader.dataOffset(in, e);
         in.seek(offset);
         auto decoder = createStreamDecoder({e.method, {}, e.size}, nullptr, 0);
+        if (small) {
+            // Decoded in memory, written with its metadata through one handle.
+            std::vector<std::uint8_t> data;
+            data.reserve(std::size_t(e.size));
+            std::vector<std::uint8_t> buffer(std::size_t(std::min<std::uint64_t>(kReadPiece, std::max<std::uint64_t>(e.packedSize, 1))));
+            std::uint64_t remaining = e.packedSize;
+            do {
+                m_state.checkCancel();
+                const std::size_t n = std::size_t(std::min<std::uint64_t>(remaining, buffer.size()));
+                in.readExact(buffer.data(), n);
+                remaining -= n;
+                decoder->feed(buffer.data(), n, remaining == 0, [&](const std::uint8_t *p, std::size_t len) {
+                    if (data.size() + len > e.size) throw Error("size mismatch");
+                    data.insert(data.end(), p, p + len);
+                });
+            } while (remaining);
+            if (data.size() != e.size) throw Error("size mismatch");
+            const bool crcOk = !e.hasCrc || crc32(data.data(), data.size()) == e.crc;
+            writeWholeFile(out, data.data(), data.size(), crcOk ? metadataOf(e) : FileMetadata{});
+            m_state.bytesDone += data.size();
+            if (!crcOk) throw Error("CRC mismatch (data is corrupt)");
+            return;
+        }
         FileSink sink(e, out, !m_options.testOnly);
         try {
             std::vector<std::uint8_t> buffer(std::size_t(std::min<std::uint64_t>(kReadPiece, std::max<std::uint64_t>(e.packedSize, 1))));
@@ -1778,14 +2306,81 @@ private:
         ++m_state.filesDone;
     }
 
+    // A 7z block big enough to be decoded in a pipeline, read ahead.
+    bool streamedFolder(const SevenZFolder &folder) const
+    {
+        return !folder.packSizes.empty() && folder.packSizes[0] > m_options.batchSize && sevenZFolderSupported(folder);
+    }
+
+    // Reads ahead by several threads (one thread reading 4 MiB at a time
+    // copied from the file cache at about 1.3 GiB/s). When a GPU decodes
+    // LZ4/Zstd, up to RAM/16 (at most 1 GiB) ahead: read while CUDA starts
+    // up, it is the backlog that lets the GPU, faster than the reads, run
+    // without waiting (more only costs page faults and freeing); otherwise
+    // 8 blocks.
+    std::unique_ptr<BlockReader> makeBlockReader(const fs::path &path, const std::vector<BlockReader::Range> &ranges, bool chunked) const
+    {
+        const char *env = std::getenv("VYRA_READERS");
+        const int readers = std::clamp(env ? std::atoi(env) : 8, 1, 32);
+        const std::size_t blockBytes = std::size_t(chunked ? 64 : 16) << 20;
+        std::uint64_t ahead = std::uint64_t(blockBytes) * 8;
+        if (chunked && m_gpuDecode)
+            ahead = std::clamp<std::uint64_t>(physicalMemory() / 16, ahead, std::uint64_t(1) << 30);
+        return std::make_unique<BlockReader>(path, ranges, blockBytes, std::size_t(ahead / blockBytes), readers);
+    }
+
     void extractSevenZ()
     {
+        // CUDA start-up (about half a second) overlaps reading the header and
+        // the first blocks (BlockReader).
+        // Once the header is read, the start-up thread also prepares the
+        // backend for the big blocks (prepareWanted: method, batch bytes; 0
+        // bytes: nothing). Declared after backendInit, so on an early exit
+        // the promise breaks before the future waits for that thread.
+        // Auto starts the GPU for a big archive file and decides once the
+        // header tells how much LZ4/Zstd its big blocks hold (m_gpuDecode).
+        const BackendKind requested = m_options.backend;
+        std::error_code sizeError;
+        const std::uint64_t archiveBytes = fs::file_size(m_archive, sizeError);
+        const bool startGpu = requested == BackendKind::Gpu ||
+                              (requested == BackendKind::Auto && !sizeError && archiveBytes >= kAutoGpuDecodeBytes / 10 * 3);
+        const BackendKind kind = requested == BackendKind::Gpu ? BackendKind::Gpu : BackendKind::Auto;
+        m_gpuDecode = requested == BackendKind::Gpu;
+        std::future<std::unique_ptr<Backend>> backendInit;
+        std::promise<std::pair<Method, std::size_t>> prepareWanted;
+        if (startGpu) {
+            const int device = m_options.gpuDevice;
+            backendInit = std::async(std::launch::async, [this, kind, device, wanted = prepareWanted.get_future()]() mutable {
+                raiseThreadPriority(); // ahead of the readers: decoding waits for this
+                std::unique_ptr<Backend> started = selectBackend(kind, m_pool, device);
+                try {
+                    const auto w = wanted.get();
+                    if (w.second) started->prepareDecompress(w.first, w.second);
+                } catch (const std::exception &) {
+                    // broken promise (the job ended early) or no room: decoding prepares again
+                }
+                return started;
+            });
+        }
         SevenZReader reader;
         reader.open(m_archive);
+        profileMark("7z header read");
         const auto &items = reader.items();
         const auto &folders = reader.folders();
         std::vector<std::vector<std::size_t>> folderItems(folders.size());
         std::vector<bool> wanted(items.size(), false);
+        // Declared before any job is queued and after the reader, so on any
+        // exit the writers stop before what their jobs refer to goes away.
+        std::unique_ptr<FileWriters> writers;
+        {
+            std::vector<const Entry *> files;
+            for (const SevenZItem &it : items)
+                if (!it.directory && selected(it.path, m_options.selection)) files.push_back(&it);
+            const bool unique = createFolders(files);
+            const int threads = FileWriters::threadCount();
+            if (!m_options.testOnly && unique && threads > 0) writers = std::make_unique<FileWriters>(threads);
+            profileMark("folders created");
+        }
         for (std::size_t i = 0; i < items.size(); ++i) {
             const SevenZItem &it = items[i];
             if (it.folder >= 0) folderItems[std::size_t(it.folder)].push_back(i);
@@ -1821,36 +2416,97 @@ private:
                 needBackend |= m == Method::LZ4 || m == Method::Zstd;
             }
         }
+        // The big blocks (decoded one at a time, after the small ones) are
+        // read ahead from now on, by one reader.
+        std::vector<BlockReader::Range> ranges;
+        std::map<std::size_t, std::size_t> rangeOf;
+        bool chunkedRanges = false;
+        std::uint64_t chunkedBytes = 0;
+        std::pair<Method, std::size_t> prepare{Method::Store, 0};
+        for (std::size_t f : large) {
+            if (!streamedFolder(folders[f])) continue;
+            rangeOf[f] = ranges.size();
+            ranges.push_back({folders[f].packOffsets[0], folders[f].packSizes[0]});
+            const auto chain = folders[f].decodeChain();
+            const Method m = chain.empty() ? Method::Store : folders[f].coders[chain.back()].method;
+            if (m == Method::LZ4 || m == Method::Zstd) {
+                if (!chunkedRanges) prepare = {m, std::size_t(m_options.batchSize)};
+                chunkedRanges = true;
+                chunkedBytes += folders[f].unpackSize();
+            }
+        }
+        if (requested == BackendKind::Auto && startGpu && chunkedBytes >= kAutoGpuDecodeBytes) m_gpuDecode = true;
+        if (std::getenv("VYRA_PROFILE"))
+            std::fprintf(stderr, "[auto] decode: %.2f GiB in big LZ4/Zstd blocks -> %s\n", double(chunkedBytes) / double(1u << 30),
+                         m_gpuDecode ? "GPU" : "CPU");
+        prepareWanted.set_value(m_gpuDecode ? prepare : std::pair<Method, std::size_t>{Method::Store, 0});
+        // The backend outlives the read-ahead memory registered with it.
         std::mutex backendMutex;
         std::unique_ptr<Backend> backend;
         std::unique_ptr<LockedBackend> locked;
-        if (needBackend) {
-            backend = selectBackend(decodeBackend(), m_pool, m_options.gpuDevice);
-            locked = std::make_unique<LockedBackend>(*backend, backendMutex);
-        }
-        {
+        std::unique_ptr<BlockReader> blocks;
+        if (!ranges.empty()) blocks = makeBlockReader(reader.path(), ranges, chunkedRanges);
+        // Waits for the backend the first time a block needs it.
+        std::exception_ptr backendFailure; // no requested backend: the whole job fails, as before decoding
+        auto attach = [&]() -> Backend * {
+            if (backendFailure) std::rethrow_exception(backendFailure);
+            if (!backend) {
+                try {
+                    // Auto without enough for the GPU: the CPU (a GPU started
+                    // just in case finishes in the background).
+                    backend = m_gpuDecode ? backendInit.get() : selectBackend(BackendKind::Cpu, m_pool);
+                } catch (...) {
+                    backendFailure = std::current_exception();
+                    throw;
+                }
+                locked = std::make_unique<LockedBackend>(*backend, backendMutex);
+                profileMark("decode backend ready");
+                std::lock_guard<std::mutex> lock(m_state.mutex);
+                m_state.backend = backend->info().name;
+            }
+            return backend.get();
+        };
+        if (!needBackend) {
             std::lock_guard<std::mutex> lock(m_state.mutex);
-            m_state.backend = backend ? backend->info().name : "CPU (" + std::to_string(m_pool.size()) + " threads)";
+            m_state.backend = "CPU (" + std::to_string(m_pool.size()) + " threads)";
         }
-        auto decode = [&](std::size_t f, Backend *b, bool directWrites) {
+        if (needBackend && !small.empty()) attach();
+        auto decode = [&](std::size_t f, const std::function<Backend *()> &b, bool directWrites) {
             m_state.checkCancel();
             try {
-                decodeFolder(reader, f, folderItems[f], wanted, b, directWrites);
+                const auto r = rangeOf.find(f);
+                decodeFolder(reader, f, folderItems[f], wanted, b, directWrites, writers.get(), r == rangeOf.end() ? nullptr : blocks.get(),
+                             r == rangeOf.end() ? 0 : r->second);
             } catch (const Cancelled &) {
                 throw;
             } catch (const std::exception &ex) {
+                if (backendFailure) throw;
                 warn(utf8FromPath(m_archive.filename()) + " block " + std::to_string(f) + ": " + ex.what());
             }
         };
         // Small folders in parallel (non-solid archives), big ones one at a
         // time with the whole backend batch-decoding inside each. Only the
         // latter write big files unbuffered: one such writer at a time.
-        m_pool.parallelFor(small.size(), [&](std::size_t k) { decode(small[k], locked.get(), false); });
-        for (std::size_t f : large) decode(f, locked.get(), true);
+        // Big folders come after all small ones and one at a time, so their
+        // decoders may call the backend from several threads (a GPU overlaps
+        // the calls).
+        const std::function<Backend *()> shared = [&]() -> Backend * { return locked.get(); };
+        const std::function<Backend *()> whole = [&]() -> Backend * { return needBackend ? attach() : nullptr; };
+        m_pool.parallelFor(small.size(), [&](std::size_t k) { decode(small[k], shared, false); });
+        for (std::size_t f : large) decode(f, whole, true);
+        profileMark("blocks decoded");
+        blocks.reset(); // its memory: before the writers' wait
+        if (writers) writers->wait(); // before folder times are set
+        m_state.checkCancel();        // a cancel during the last writes
     }
 
+    // writers: small files go to them (null: everything is written here).
+    // backendFor: the batch backend (waits for it), asked for only by
+    // LZ4/Zstd blocks. blocks/range: where a big block's bytes come from
+    // (null: read here).
     void decodeFolder(const SevenZReader &reader, std::size_t folderIndex, const std::vector<std::size_t> &members,
-                      const std::vector<bool> &wanted, Backend *backend, bool directWrites)
+                      const std::vector<bool> &wanted, const std::function<Backend *()> &backendFor, bool directWrites,
+                      FileWriters *writers, BlockReader *blocks = nullptr, std::size_t range = 0)
     {
         const SevenZFolder &folder = reader.folders()[folderIndex];
         const auto &items = reader.items();
@@ -1864,18 +2520,47 @@ private:
         }
         const auto chain = folder.decodeChain();
         const SevenZCoder &base = folder.coders[chain.back()];
+        const bool chunked = base.method == Method::LZ4 || base.method == Method::Zstd;
         const std::size_t batch = std::size_t(std::min<std::uint64_t>(m_options.batchSize, std::max<std::uint64_t>(folder.packSizes[0], 1 << 16)));
-        auto decoder = createStreamDecoder({base.method, base.properties, folder.unpackSizes[chain.back()]}, backend, batch);
+        // A big block decodes one batch while the previous goes to the
+        // files, its bytes read ahead (BlockReader).
+        const bool pipelined = streamedFolder(folder);
+        std::unique_ptr<BlockReader> ownBlocks;
+        if (pipelined && !blocks) {
+            ownBlocks = makeBlockReader(reader.path(), {{folder.packOffsets[0], folder.packSizes[0]}}, chunked);
+            blocks = ownBlocks.get();
+            range = 0;
+        }
+        Backend *backend = chunked ? backendFor() : nullptr;
+        if (backend && pipelined) {
+            // Usually done already by the start-up thread; without room for
+            // it, batches allocate as they go.
+            try {
+                backend->prepareDecompress(base.method, batch);
+            } catch (const std::exception &) {
+            }
+        }
+        auto decoder = createStreamDecoder({base.method, base.properties, folder.unpackSizes[chain.back()]}, backend, batch, pipelined);
         for (std::size_t k = chain.size() - 1; k-- > 0;) decoder = createBcjDecoder(std::move(decoder));
 
         std::size_t member = 0;
         std::uint64_t remainingInItem = 0;
         std::unique_ptr<FileSink> sink;
+        // A small file collected in memory for the writers.
+        bool buffering = false;
+        fs::path bufferedOut;
+        std::vector<std::uint8_t> buffered;
+        // CRC of the buffered file from the decoder's pieces (bufferedChecked:
+        // all of its bytes came with one).
+        std::uint32_t bufferedCrc = 0;
+        bool bufferedChecked = true;
         bool skipCurrent = false;
         auto finishCurrent = [&] {
             if (member >= members.size()) return;
-            const SevenZItem &it = items[members[member]];
+            const std::size_t idx = members[member];
+            const SevenZItem &it = items[idx];
             if (sink) {
+                StageTimer::Scope timed{m_sinkTime};
                 try {
                     sink->finish();
                 } catch (const std::exception &ex) {
@@ -1883,10 +2568,19 @@ private:
                 }
                 sink.reset();
             }
-            if (wanted[members[member]]) ++m_state.filesDone;
+            if (buffering) {
+                // counts the file when written
+                writeLater(*writers, it, std::move(bufferedOut), std::move(buffered),
+                           bufferedChecked ? std::optional<std::uint32_t>(bufferedCrc) : std::nullopt);
+                buffering = false;
+            } else if (wanted[idx]) {
+                ++m_state.filesDone;
+            }
             ++member;
         };
         auto startItem = [&] {
+            // Per file too: one read of a block of tiny files holds thousands.
+            m_state.checkCancel();
             while (member < members.size()) {
                 const std::size_t idx = members[member];
                 const SevenZItem &it = items[idx];
@@ -1896,8 +2590,18 @@ private:
                     fs::path out;
                     if (prepareFile(it, out)) {
                         m_state.setItem(it.path);
-                        sink = std::make_unique<FileSink>(it, out, !m_options.testOnly, true,
-                                                          directWrites && it.size >= (std::uint64_t(64) << 20));
+                        if (writers && it.size <= FileWriters::kMaxFileSize) {
+                            buffering = true;
+                            bufferedOut = std::move(out);
+                            buffered = std::vector<std::uint8_t>();
+                            buffered.reserve(std::size_t(it.size));
+                            bufferedCrc = 0;
+                            bufferedChecked = true;
+                        } else {
+                            StageTimer::Scope timed{m_sinkTime};
+                            sink = std::make_unique<FileSink>(it, out, !m_options.testOnly, true,
+                                                              directWrites && it.size >= (std::uint64_t(64) << 20));
+                        }
                     } else {
                         skipCurrent = true;
                     }
@@ -1911,8 +2615,16 @@ private:
             while (n) {
                 if (member >= members.size()) throw Error("more data than expected in 7z block");
                 const std::size_t take = std::size_t(std::min<std::uint64_t>(n, remainingInItem));
-                if (sink) sink->write(p, take);
-                if (!skipCurrent) m_state.bytesDone += take;
+                if (sink) {
+                    StageTimer::Scope timed{m_sinkTime};
+                    sink->write(p, take);
+                }
+                if (buffering) {
+                    buffered.insert(buffered.end(), p, p + take);
+                    bufferedChecked = false;
+                } else if (!skipCurrent) {
+                    m_state.bytesDone += take;
+                }
                 p += take;
                 n -= take;
                 remainingInItem -= take;
@@ -1922,18 +2634,70 @@ private:
                 }
             }
         };
-        InFile in(reader.path());
-        in.seek(folder.packOffsets[0]);
+        // Pieces with their CRC computed by the backend; they never cross a
+        // file boundary (the cuts below).
+        auto consumeChecked = [&](const std::uint8_t *p, std::size_t n, std::uint32_t crc) {
+            if (member >= members.size()) throw Error("more data than expected in 7z block");
+            if (n > remainingInItem) throw Error("internal error: decoded piece crosses a file boundary");
+            if (sink) {
+                StageTimer::Scope timed{m_sinkTime};
+                sink->writeChecked(p, n, crc);
+            }
+            if (buffering) {
+                buffered.insert(buffered.end(), p, p + n);
+                bufferedCrc = crc32Combine(bufferedCrc, crc, n);
+            } else if (!skipCurrent) {
+                m_state.bytesDone += n;
+            }
+            remainingInItem -= n;
+            if (remainingInItem == 0) {
+                finishCurrent();
+                startItem();
+            }
+        };
+        {
+            std::vector<std::uint64_t> cuts;
+            cuts.reserve(members.size());
+            std::uint64_t end = 0;
+            for (std::size_t i : members) cuts.push_back(end += items[i].size);
+            decoder->setChecked(std::move(cuts), !m_options.testOnly, consumeChecked);
+        }
         std::uint64_t remaining = folder.packSizes[0];
-        std::vector<std::uint8_t> buffer(std::size_t(std::min<std::uint64_t>(kReadPiece, std::max<std::uint64_t>(remaining, 1))));
         try {
-            do {
-                m_state.checkCancel();
-                const std::size_t n = std::size_t(std::min<std::uint64_t>(remaining, buffer.size()));
-                in.readExact(buffer.data(), n);
-                remaining -= n;
-                decoder->feed(buffer.data(), n, remaining == 0, consume);
-            } while (remaining);
+            if (pipelined) {
+                for (;;) {
+                    m_state.checkCancel();
+                    std::shared_ptr<BlockReader::Block> block;
+                    {
+                        StageTimer::Scope timed{m_readTime};
+                        block = blocks->next(range);
+                    }
+                    if (!block) break;
+                    remaining -= block->size;
+                    // Page-locked once, so the GPU uploads it by DMA.
+                    if (backend) block->memory->registerWith(*backend);
+                    StageTimer::Scope timed{m_feedTime};
+                    std::uint8_t *data = block->data;
+                    const std::size_t size = block->size;
+                    if (!decoder->feedShared(block, data, BlockReader::kHeadroom, size, remaining == 0, consume))
+                        decoder->feed(data, size, remaining == 0, consume);
+                }
+            } else {
+                InFile in(reader.path());
+                in.seek(folder.packOffsets[0]);
+                std::vector<std::uint8_t> buffer(std::size_t(std::min<std::uint64_t>(kReadPiece, std::max<std::uint64_t>(remaining, 1))));
+                do {
+                    m_state.checkCancel();
+                    const std::size_t n = std::size_t(std::min<std::uint64_t>(remaining, buffer.size()));
+                    {
+                        StageTimer::Scope timed{m_readTime};
+                        in.readExact(buffer.data(), n);
+                    }
+                    remaining -= n;
+                    StageTimer::Scope timed{m_feedTime};
+                    decoder->feed(buffer.data(), n, remaining == 0, consume);
+                } while (remaining);
+            }
         } catch (...) {
             if (sink) sink->abandon();
             throw;
@@ -1952,6 +2716,8 @@ private:
     std::mutex m_warningMutex;
     std::vector<std::string> m_warnings;
     std::vector<std::pair<fs::path, std::uint64_t>> m_directories;
+    StageTimer m_sinkTime, m_queueWait, m_readTime, m_feedTime; // VYRA_PROFILE
+    bool m_gpuDecode = false; // this 7z's big LZ4/Zstd blocks go to the GPU
 };
 
 } // namespace

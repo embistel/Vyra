@@ -6,7 +6,7 @@ License does not extend to them.
 
 | Component | Use | License | How it is included |
 |---|---|---|---|
-| [NVIDIA nvCOMP](https://developer.nvidia.com/nvcomp) 5.3 | GPU compression | NVIDIA Software License Agreement (`licenses/nvCOMP-LICENSE.txt`, `licenses/nvCOMP-NOTICE.txt` in the package) | `nvcomp64_5.dll`, redistributed in binary form as part of Vyra, not in this repository |
+| [NVIDIA nvCOMP](https://developer.nvidia.com/nvcomp) 6.1 | GPU compression | NVIDIA Software License Agreement (`licenses/nvCOMP-LICENSE.txt`, `licenses/nvCOMP-NOTICE.txt` in the package) | `nvcomp64_6.dll`, redistributed in binary form as part of Vyra, not in this repository |
 | NVIDIA CUDA runtime | GPU runtime | NVIDIA CUDA EULA | statically linked `cudart_static` |
 | [Qt](https://www.qt.io/) 6 | GUI | LGPL v3 | dynamically linked DLLs, unmodified |
 | [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.2.4 | Deflate on the CPU, CRC32 | zlib License | static |
@@ -20,7 +20,7 @@ The nvCOMP library is distributed by NVIDIA under its own license, which
 allows redistributing the binary as part of an application with material
 additional functionality. It is not covered by Vyra's MIT License and may only
 be used through Vyra. Building from source downloads it from PyPI
-(`nvidia-libnvcomp-cu13==5.3.0.16`) into the git-ignored `.deps` folder.
+(`nvidia-libnvcomp-cu13==6.1.0.15`) into the git-ignored `.deps` folder.
 
 ## Qt
 

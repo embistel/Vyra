@@ -14,7 +14,7 @@
   - Nothing to fill in: `.7z` uses Zstd (or LZ4, chosen in the settings window) and `.zip` uses Deflate, both at the fastest level. Vyra only asks when extracted files already exist (replace all / keep existing / cancel), and reports errors.
   - A menu installed by an older version of the same `Vyra.exe` is updated the next time it runs.
 - **Smart Extract Here**: straight into the folder when the archive has one top-level item, otherwise into a folder named after the archive. *Extract to Folder* always creates `<name>\`.
-- **GPU and CPU engines**: nvCOMP 5.3 on the GPU and zlib-ng / LZ4 / Zstd on all CPU cores produce the same formats (Deflate, LZ4, Zstd in batches of 64 KiB chunks); *Auto* picks the faster one for the machine and the data. Without a GPU everything runs on the CPU.
+- **GPU and CPU engines**: nvCOMP 6.1 on the GPU and zlib-ng / LZ4 / Zstd on all CPU cores produce the same formats (Deflate, LZ4, Zstd in batches of 64 KiB chunks); *Auto* picks the faster one for the machine and the data. Without a GPU everything runs on the CPU.
 - **Standard output**
   | Created as | Opens in |
   |---|---|
@@ -36,7 +36,7 @@ file reads (copy / mapped, prioritised) ─▶ batches ─▶ CPU: CRC32 + compr
                                                    └▶ GPU: upload → nvCOMP → CRC32, framing, packing on the GPU ─▶ ordered direct-I/O writer
 ```
 
-- **Engine choice**: *Auto* compresses a 1 MiB sample of the input on one CPU thread and estimates what all cores would do. On a many-core CPU the fast codecs (LZ4, Zstd, Deflate level 1) run faster on the CPU than through PCIe; otherwise the GPU path is used, with CUDA start-up (~0.5 s) overlapped by CPU compression ("hybrid"). Jobs under 256 MiB always use the CPU.
+- **Engine choice**: *Auto* compresses a 1 MiB sample of the input on one CPU thread and estimates what all cores would do. On a many-core CPU the fast codecs (LZ4, Zstd, Deflate level 1) run faster on the CPU than through PCIe; otherwise the GPU path is used, with CUDA start-up (~0.5 s) overlapped by CPU compression ("hybrid"; with four cores or fewer only during start-up). Jobs under 256 MiB always use the CPU. Extraction uses the GPU when a 7z's big LZ4/Zstd blocks hold 4 GiB or more once decoded, the CPU otherwise.
 - **GPU path**: up to four batches in flight on three CUDA streams (upload, compute, download); CRC32, Deflate joining, LZ4 framing and packing run on the GPU, the result is written straight into page-locked host memory.
 - **I/O**: archives are written with unbuffered I/O (four writes in flight); big input files are partly memory-mapped, partly copied from the file cache, which together read faster than either alone.
 
@@ -47,7 +47,7 @@ file reads (copy / mapped, prioritised) ─▶ batches ─▶ CPU: CRC32 + compr
 - Large inputs are split into solid blocks (default 4 GiB); zip switches to ZIP64 automatically.
 - **gz / lz4 files** hold one file each and are written next to it, like `gzip -k`; existing outputs and files that are already `.gz`/`.tgz`/`.lz4` are skipped with a warning. A `.gz` is a single gzip member: header with the name (ASCII names) and time plus an extra field `Vy` holding the 64-bit size, the joined Deflate stream, CRC32 and size. A `.lz4` is one LZ4 frame with independent blocks and the content size.
 
-## Performance (v0.2, measured)
+## Performance (measured; compression with v0.2)
 
 Test PC: 2× Xeon E5-2698 v3 (32 cores, 2014) with only 3 memory channels populated, RTX 3090 on PCIe 3.0 x16, WD SN770 NVMe SSD, Windows 10.
 Method: every tool compresses the same input from the file cache and writes a real archive to the NVMe SSD; the time is the whole command (process start to exit), median of 5 interleaved rounds (`7z.exe` and `vyra-cli.exe` alternate, so both see the same background load).
@@ -81,6 +81,19 @@ Method: every tool compresses the same input from the file cache and writes a re
 | **Vyra `.lz4`** (Auto → CPU) | **1.69–1.75 s** | **2.5–2.6 GiB/s** | 28.1% |
 
 Vyra's gzip is **43–49×** faster than 7-Zip's; 7-Zip's slower Deflate search packs tighter. Reading them back: `.gz` decodes serially at ~550 MiB/s (gzip has no block index); `.lz4` decodes in parallel at ~2.5 GiB/s and extracts at ~1.4 GiB/s.
+
+**Extracting the folder of 4,043 files, 2.0 GiB** (v0.3; archive in the file cache, output to the NVMe SSD, Defender real-time protection on; median of 3 runs in each of two rounds, tools alternating; another program kept about 14 cores busy during these rounds, so the absolute times are higher than on an idle PC):
+
+| Tool / archive | Round 1 | Round 2 |
+|---|---|---|
+| 7-Zip 26.02 `x` `.zip` / `.7z` Deflate | 25.7 s / 24.5 s | — |
+| Vyra v0.2 `.7z` Zstd | 21.2 s | 29.4 s |
+| **Vyra 0.3 `.7z` Zstd** | **3.8 s** | **4.2 s** |
+| Vyra 0.3 `.7z` LZ4 | 3.4 s | 4.8 s |
+| Vyra 0.3 `.zip` | 5.8 s | 6.1 s |
+
+- Decoding is not what takes the time: decoding and checking this archive without writing takes about 1.3 s. On this PC creating a file costs ~2–3 ms whatever its size (real-time scanning), and 7-Zip creates them one after another. Vyra 0.3 sets each file's time through the handle it wrote with (no reopen), creates the folders up front (one tree level at a time, in parallel) and hands small files to 8 writer threads while the decoder runs on.
+- Output to a hard disk: 21.0 s → 14.6 s (the disk's write speed is the limit). Through the Explorer verb add ~0.6 s, the wait that gathers a multi-selection into one job.
 
 ## Install
 
@@ -124,23 +137,23 @@ Options: `-m lz4|zstd|deflate|store`, `-l 0-5`, `--gpu`/`--cpu`, `--chunk 64k`, 
 
 ## Build
 
-Requirements: Visual Studio 2022 (C++), CUDA Toolkit 12.x/13.x, Qt 6.5+ (`msvc2022_64`), Python 3 (installs nvCOMP, runs tests), CMake 3.24+. GPU: NVIDIA Volta (7.0) or newer.
+Requirements: Visual Studio 2022 (C++), CUDA Toolkit 12.x/13.x, Qt 6.5+ (`msvc2022_64`), Python 3 (installs nvCOMP, runs tests), CMake 3.24+. GPU: NVIDIA Turing (7.5) or newer.
 
 ```powershell
-.\scripts\build.ps1 -InstallDependencies -Test   # installs nvCOMP 5.3 into .deps, builds, tests
+.\scripts\build.ps1 -InstallDependencies -Test   # installs nvCOMP 6.1 into .deps, builds, tests
 .\scripts\build.ps1 -Test                        # later builds
 .\scripts\build.ps1 -NoCuda -Test                # CPU-only build, no CUDA needed
 .\scripts\package.ps1                            # out\Vyra-<version>-win64.zip (Qt, nvCOMP, VC runtime)
 .\scripts\build-msi.ps1                          # out\Vyra-<version>-x64.msi (WiX 5.0.2, fetched and SHA-512-checked)
 ```
 
-zlib-ng, LZ4, Zstandard and the LZMA SDK are fetched by CMake and linked statically. `nvcomp64_5.dll` is delay-loaded: without it (or without an NVIDIA driver) Vyra runs in CPU mode.
+zlib-ng, LZ4, Zstandard and the LZMA SDK are fetched by CMake and linked statically. `nvcomp64_6.dll` is delay-loaded: without it (or without an NVIDIA driver) Vyra runs in CPU mode.
 
 Tests: `vyra_tests` (format × method × CPU / GPU / mixed CPU+GPU × batch-size round trips, gz / lz4 per-file outputs with their skip rules and concatenated gzip, device-side framing with every fast Deflate end-bit result cross-checked, Deflate joining, path safety, cancellation) and `interop_test.py` (Python zipfile / gzip / tarfile, a strict stdlib LZ4 frame decoder and the official 7-Zip, both directions). See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Roadmap
 
-- **Faster extraction of many-file archives** (no per-file reopen, parallel file writes) and **per-machine Auto calibration**: see [docs/REDESIGN-0.3.md](docs/REDESIGN-0.3.md) and [docs/PERFORMANCE-RESEARCH.md](docs/PERFORMANCE-RESEARCH.md) (Korean)
+- **Per-machine Auto calibration** and a faster GPU path: see [docs/REDESIGN-0.3.md](docs/REDESIGN-0.3.md) and [docs/PERFORMANCE-RESEARCH.md](docs/PERFORMANCE-RESEARCH.md) (Korean)
 - GPU engine: keep the CUDA context and buffers alive between jobs (start-up is the GPU's main handicap in one-shot runs); bigger batches without the page-locking cost
 - **Intel / AMD integrated GPU acceleration**: a Vulkan compute or oneAPI/OpenCL backend behind the `Backend` interface
 - Code signing for the MSI and executables; Windows 11 top-level menu (IExplorerCommand, needs a signed package)

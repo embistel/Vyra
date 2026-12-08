@@ -36,6 +36,10 @@ void reportProblems(QWidget *parent, const QString &title, const JobOutcome &out
 bool confirmOverwrite(QWidget *parent, const QString &archive, const QString &destination, bool &overwrite)
 {
     overwrite = true;
+    // A folder that does not exist yet holds nothing to replace (Extract to
+    // Folder, or Extract Here into a folder named after the archive): no
+    // listing, no look-up per file.
+    if (!QFileInfo::exists(destination)) return true;
     vyra::ArchiveListing listing;
     try {
         listing = vyra::listArchive(toPath(archive));

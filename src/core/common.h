@@ -20,6 +20,14 @@ public:
     Cancelled() : Error("operation cancelled") {}
 };
 
+// Thrown when the GPU backend stops responding (e.g. a hung decompression
+// kernel on corrupt input); callers may retry the batch on the CPU and skip
+// CUDA teardown on exit.
+class BackendLost final : public Error {
+public:
+    using Error::Error;
+};
+
 // Zip and 7z hold many files; gz (gzip) and lz4 (LZ4 frame) hold exactly
 // one file each, like the gzip and lz4 command-line tools.
 enum class Format { Zip, SevenZip, Gzip, Lz4 };

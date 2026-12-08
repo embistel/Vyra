@@ -6,9 +6,12 @@
 #include "core/crc32.h"
 #include "core/deflatestream.h"
 #include "core/fileio.h"
+#include "core/framing.h"
+#include "core/sevenz.h"
 #include "core/streamdecoder.h"
 #include "core/threadpool.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,9 +19,20 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 using namespace vyra;
 
@@ -168,6 +182,235 @@ void testFramed(Backend &backend)
             if (k < crcs.size()) CHECK(crcs[k] == crc32(streams[k].data(), streams[k].size()));
         }
         std::cout << "ok   framed " << methodName(method) << "\n";
+    }
+}
+
+// A framed stream of `data` as Vyra writes it: Zstd, one frame per 64 KiB
+// chunk; LZ4, one frame (independent 64 KiB blocks) per entry of `frames`
+// (sizes adding up to data.size()), so every frame but a 64 KiB multiple
+// ends in a short block.
+std::vector<std::uint8_t> framedStream(Backend &cpu, Method method, const std::vector<std::uint8_t> &data, const std::vector<std::size_t> &frames)
+{
+    std::vector<Span> chunks;
+    std::vector<bool> starts, ends;
+    std::size_t at = 0;
+    for (std::size_t f : frames) {
+        for (std::size_t off = 0; off < f; off += 65536) {
+            chunks.push_back({at + off, std::min<std::size_t>(65536, f - off)});
+            starts.push_back(off == 0);
+            ends.push_back(off + 65536 >= f);
+        }
+        at += f;
+    }
+    ChunkOutput out;
+    cpu.compress(method, 1, data.data(), chunks, out);
+    std::vector<std::uint8_t> stream;
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        if (method == Method::Zstd) {
+            stream.insert(stream.end(), out.chunk(i), out.chunk(i) + out.chunkSize(i));
+            continue;
+        }
+        std::uint8_t buffer[16];
+        if (starts[i]) stream.insert(stream.end(), buffer, buffer + writeLz4FrameHeader(buffer, 65536));
+        const std::size_t at0 = stream.size();
+        stream.resize(at0 + lz4BlockSize(out.chunkSize(i), chunks[i].size));
+        writeLz4Block(stream.data() + at0, out.chunk(i), out.chunkSize(i), data.data() + chunks[i].offset, chunks[i].size);
+        if (ends[i]) stream.insert(stream.end(), buffer, buffer + writeLz4EndMark(buffer));
+    }
+    return stream;
+}
+
+// Batch decoding with backend-computed CRC pieces (setChecked), fed in
+// pieces (feed) or as caller-owned blocks (feedShared, with headroom too
+// small for the carried bytes now and then), keeping the decoded bytes or
+// not (verification: a GPU keeps them on the device). Item boundaries
+// right after the short last block of an LZ4 frame make the pieces placed
+// ahead wrong, which must be noticed and redone.
+void testCheckedDecoding(Backend &backend, Backend &cpu, const char *tag)
+{
+    const auto data = textLike((10u << 20) + 12345, 31);
+    const std::vector<std::size_t> frames = {3000001, 2500000, 65536 * 9, data.size() - 3000001 - 2500000 - 65536 * 9};
+    // Item ends: assorted, right at and just after frame ends, and the end.
+    std::vector<std::uint64_t> cuts = {1, 65535, 65536, 700000, 3000001, 3000002, 3000001 + 10, 4200000, 5500001, 5500002 + 4096,
+                                       5500001 + 65536 * 9, 9000000};
+    cuts.push_back(data.size());
+    for (Method method : {Method::LZ4, Method::Zstd}) {
+        const auto stream = framedStream(cpu, method, data, frames);
+        for (bool keep : {true, false})
+            for (int mode = 0; mode < 3; ++mode) { // 0: feed, 1: feedShared, 2: feedShared with 16 bytes of headroom
+                auto decoder = createStreamDecoder({method, {}, data.size()}, &backend, 256u << 10, true);
+                std::uint64_t pos = 0;
+                std::vector<std::uint32_t> crc(cuts.size(), 0);
+                bool ok = true;
+                auto segment = [&](std::uint64_t at) { return std::size_t(std::upper_bound(cuts.begin(), cuts.end(), at) - cuts.begin()); };
+                const Sink sink = [&](const std::uint8_t *p, std::size_t n) {
+                    if (!p || pos + n > data.size() || std::memcmp(p, data.data() + pos, n) != 0) ok = false;
+                    while (n && ok) {
+                        const std::size_t k = segment(pos);
+                        const std::size_t take = std::size_t(std::min<std::uint64_t>(n, cuts[k] - pos));
+                        crc[k] = crc32Update(crc[k], p, take);
+                        p += take;
+                        n -= take;
+                        pos += take;
+                    }
+                };
+                CHECK(decoder->setChecked(cuts, keep, [&](const std::uint8_t *p, std::size_t n, std::uint32_t c) {
+                    const std::size_t k = segment(pos);
+                    if (k >= cuts.size() || pos + n > cuts[k]) ok = false; // crosses an item end
+                    if (keep && (!p || std::memcmp(p, data.data() + pos, n) != 0)) ok = false;
+                    if (ok) crc[k] = crc32Combine(crc[k], c, n);
+                    pos += n;
+                }));
+                std::mt19937 rng(41 + mode);
+                for (std::size_t off = 0; off < stream.size();) {
+                    const std::size_t n = std::min<std::size_t>(stream.size() - off, 100000 + rng() % 900000);
+                    const bool end = off + n == stream.size();
+                    if (mode == 0) {
+                        decoder->feed(stream.data() + off, n, end, sink);
+                    } else {
+                        const std::size_t headroom = mode == 1 ? (std::size_t(4) << 20) : 16;
+                        auto block = std::make_shared<std::vector<std::uint8_t>>(headroom + n);
+                        std::memcpy(block->data() + headroom, stream.data() + off, n);
+                        std::uint8_t *at = block->data() + headroom;
+                        if (!decoder->feedShared(block, at, headroom, n, end, sink)) decoder->feed(at, n, end, sink);
+                    }
+                    off += n;
+                }
+                bool crcsMatch = pos == data.size();
+                for (std::size_t k = 0; k < cuts.size() && crcsMatch; ++k) {
+                    const std::uint64_t from = k ? cuts[k - 1] : 0;
+                    crcsMatch = crc[k] == crc32(data.data() + from, std::size_t(cuts[k] - from));
+                }
+                if (!ok || !crcsMatch)
+                    std::cerr << "  checked decoding " << tag << " " << methodName(method) << " keep " << keep << " mode " << mode << " differs\n";
+                CHECK(ok && crcsMatch);
+            }
+        // An x86 BCJ filter on top (it takes neither pieces nor shared
+        // blocks): same output as on the streaming decoder.
+        std::vector<std::uint8_t> viaBatches, viaStream;
+        auto batched = createBcjDecoder(createStreamDecoder({method, {}, data.size()}, &backend, 256u << 10, true));
+        auto streaming = createBcjDecoder(createStreamDecoder({method, {}, data.size()}, nullptr, 0));
+        CHECK(!batched->setChecked(cuts, true, [](const std::uint8_t *, std::size_t, std::uint32_t) {}));
+        auto block = std::make_shared<std::vector<std::uint8_t>>(stream);
+        if (!batched->feedShared(block, block->data(), 0, block->size(), true,
+                                 [&](const std::uint8_t *p, std::size_t n) { viaBatches.insert(viaBatches.end(), p, p + n); }))
+            batched->feed(stream.data(), stream.size(), true, [&](const std::uint8_t *p, std::size_t n) { viaBatches.insert(viaBatches.end(), p, p + n); });
+        streaming->feed(stream.data(), stream.size(), true, [&](const std::uint8_t *p, std::size_t n) { viaStream.insert(viaStream.end(), p, p + n); });
+        CHECK(viaBatches == viaStream && viaStream.size() == data.size());
+        std::cout << "ok   checked decoding " << tag << " " << methodName(method) << "\n";
+    }
+}
+
+// Two big 7z blocks read ahead by one reader: the first one broken at its
+// start (its second read-ahead block still unread when it fails), the second
+// one must still come out whole.
+void testBrokenBigBlock(const fs::path &work, BackendKind backend, const char *tag)
+{
+    const fs::path src = work / "bigblocks";
+    fs::remove_all(src);
+    const auto a = randomBytes(72u << 20, 51); // stays ~72 MiB packed: two read-ahead blocks
+    const auto b = textLike(6u << 20, 52);
+    writeFile(src / "a.bin", a);
+    writeFile(src / "b.txt", b);
+    const fs::path archive = work / (std::string("bigblocks-") + tag + ".7z");
+    const fs::path out = work / (std::string("bigblocks-") + tag + "-out");
+    fs::remove_all(out);
+    try {
+        CompressOptions o;
+        o.format = Format::SevenZip;
+        o.method = Method::Zstd;
+        o.backend = BackendKind::Cpu;
+        o.solidBlockSize = 16u << 20; // a.bin and b.txt in blocks of their own
+        createArchive(archive, {src}, o);
+        ExtractOptions x;
+        x.backend = backend;
+        x.batchSize = 1u << 20; // both blocks are big ones
+        {
+            const OperationResult whole = extractArchive(archive, out, x);
+            CHECK(whole.warnings.empty());
+            CHECK(readFile(out / "bigblocks" / "a.bin") == a);
+            CHECK(readFile(out / "bigblocks" / "b.txt") == b);
+            fs::remove_all(out);
+        }
+        {
+            // The first packed stream starts right after the 32-byte signature
+            // header: break the magic of its first Zstd frame.
+            std::fstream f(archive, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(32);
+            const char zeros[4] = {};
+            f.write(zeros, 4);
+        }
+        const OperationResult r = extractArchive(archive, out, x);
+        CHECK(!r.warnings.empty());
+        CHECK(readFile(out / "bigblocks" / "b.txt") == b);
+        std::cout << "ok   broken big block " << tag << "\n";
+    } catch (const std::exception &e) {
+        ++g_failures;
+        std::cerr << "FAIL broken big block " << tag << ": " << e.what() << "\n";
+    }
+}
+
+// 7z LZ4: a folder that starts inside a batch must not get a short block
+// where that batch ends. Only the last block of each folder's frame may
+// decode to less than the chunk size, so decoders can place CRC pieces
+// ahead (ChunkedDecoder).
+void testLz4BatchGrid(const fs::path &work, Backend &cpu, BackendKind backend, const char *tag)
+{
+    const fs::path src = work / "lz4grid";
+    fs::remove_all(src);
+    // Folders of about 1 MiB in batches of 1 MiB: most folders start inside a batch.
+    const std::size_t sizes[] = {700000, 1500000, 333333, 2300000, 900001, 1200000};
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < std::size(sizes); ++i) {
+        writeFile(src / ("f" + std::to_string(i) + ".txt"), textLike(sizes[i], unsigned(60 + i)));
+        total += sizes[i];
+    }
+    const fs::path archive = work / (std::string("lz4grid-") + tag + ".7z");
+    try {
+        CompressOptions o;
+        o.format = Format::SevenZip;
+        o.method = Method::LZ4;
+        o.backend = backend;
+        o.batchSize = 1u << 20;
+        o.solidBlockSize = 1u << 20;
+        createArchive(archive, {src}, o);
+        SevenZReader reader;
+        reader.open(archive);
+        const auto packed = readFile(archive);
+        std::uint64_t decodedTotal = 0;
+        std::size_t shortBlocks = 0;
+        for (const SevenZFolder &f : reader.folders()) {
+            const std::uint8_t *stream = packed.data() + f.packOffsets[0];
+            FrameParser parser(FrameParser::Kind::LZ4);
+            std::vector<FramedChunk> chunks;
+            CHECK(parser.parse(stream, std::size_t(f.packSizes[0]), chunks) == f.packSizes[0]);
+            std::vector<Span> in, out;
+            std::vector<std::size_t> decoded(chunks.size()), index;
+            for (std::size_t k = 0; k < chunks.size(); ++k) {
+                if (chunks[k].raw) { decoded[k] = chunks[k].size; continue; }
+                in.push_back({chunks[k].offset, chunks[k].size});
+                out.push_back({index.size() * 65536, 65536});
+                index.push_back(k);
+            }
+            std::vector<std::uint8_t> buffer(index.size() * 65536);
+            std::vector<std::size_t> actual;
+            if (!in.empty()) cpu.decompress(Method::LZ4, stream, in, buffer.data(), out, actual);
+            for (std::size_t j = 0; j < index.size(); ++j) decoded[index[j]] = actual[j];
+            std::uint64_t folderBytes = 0;
+            for (std::size_t k = 0; k < chunks.size(); ++k) {
+                if (k + 1 < chunks.size() && decoded[k] != 65536) ++shortBlocks;
+                folderBytes += decoded[k];
+            }
+            CHECK(folderBytes == f.unpackSize());
+            decodedTotal += folderBytes;
+        }
+        CHECK(reader.folders().size() >= 4);
+        CHECK(decodedTotal == total);
+        CHECK(shortBlocks == 0);
+        std::cout << "ok   lz4 batch grid " << tag << " (" << reader.folders().size() << " folders)\n";
+    } catch (const std::exception &e) {
+        ++g_failures;
+        std::cerr << "FAIL lz4 batch grid " << tag << ": " << e.what() << "\n";
     }
 }
 
@@ -454,6 +697,181 @@ void testSelectionAndCancel(const fs::path &work, const fs::path &fixture)
     CHECK(!fs::exists(fs::path(cancelled).concat(".vyra-partial")));
 }
 
+// Read-only / hidden outputs of an earlier run would block remove_all.
+void removeTree(const fs::path &root)
+{
+    std::error_code ec;
+    if (!fs::exists(root, ec)) return;
+    for (auto it = fs::recursive_directory_iterator(root, ec); it != fs::recursive_directory_iterator(); it.increment(ec))
+        makeOverwritable(it->path());
+    fs::remove_all(root);
+}
+
+void setHidden(const fs::path &path)
+{
+#ifdef _WIN32
+    SetFileAttributesW(path.c_str(), GetFileAttributesW(path.c_str()) | FILE_ATTRIBUTE_HIDDEN);
+#else
+    (void)path;
+#endif
+}
+
+bool writable(const fs::path &path) { return (fs::status(path).permissions() & fs::perms::owner_write) != fs::perms::none; }
+
+// What the byte-for-byte round trips cannot see, for 7z (one solid block)
+// and zip:
+// - extracted files and folders get their recorded times;
+// - a read-only (and on Windows hidden) file stays read-only;
+// - extracting again over that output replaces every file without warnings,
+//   and keep-existing leaves a changed file alone;
+// - the same path twice in one archive ends up with the later copy (the
+//   earlier one with keep-existing).
+// The tree mixes hundreds of tiny files with one file above the buffered
+// write cutoff, so both write paths run in the same block.
+void testExtractMetadata(const fs::path &work)
+{
+    const fs::path tree = work / "meta-tree";
+    removeTree(tree);
+    writeFile(tree / "a" / "old.txt", textLike(1000, 31));
+    writeFile(tree / "a" / "b" / "deep.txt", textLike(70000, 32));
+    writeFile(tree / "ro.txt", textLike(500, 33));
+    for (int i = 0; i < 300; ++i) writeFile(tree / "small" / ("s" + std::to_string(i)), textLike(std::size_t(i) * 11, 200 + unsigned(i)));
+    writeFile(tree / "small" / "s150-big.bin", textLike(20u << 20, 34));
+    const auto daysAgo = [](int days) { return fs::file_time_type::clock::now() - std::chrono::hours(24 * days); };
+    fs::last_write_time(tree / "a" / "old.txt", daysAgo(400));
+    fs::last_write_time(tree / "a" / "b" / "deep.txt", daysAgo(300));
+    fs::last_write_time(tree / "a" / "b", daysAgo(200)); // folders after their contents
+    fs::last_write_time(tree / "a", daysAgo(100));
+    setHidden(tree / "ro.txt");
+    // All write bits: on Windows only that sets the read-only attribute.
+    fs::permissions(tree / "ro.txt", fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                    fs::perm_options::remove);
+    CHECK(!writable(tree / "ro.txt"));
+    const auto expected = snapshot(tree);
+    const char *timed[] = {"a/old.txt", "a/b/deep.txt", "a/b", "a"};
+
+    for (Format format : {Format::SevenZip, Format::Zip}) {
+        const std::string name = std::string("meta-") + formatName(format);
+        const fs::path archive = work / (name + (format == Format::Zip ? ".zip" : ".7z"));
+        const fs::path out = work / (name + "-out");
+        removeTree(out);
+        try {
+            CompressOptions o;
+            o.format = format;
+            o.method = format == Format::Zip ? Method::Deflate : Method::Zstd;
+            o.backend = BackendKind::Cpu;
+            createArchive(archive, {tree}, o);
+            ExtractOptions x;
+            x.backend = BackendKind::Cpu;
+            const fs::path root = out / tree.filename();
+
+            OperationResult r = extractArchive(archive, out, x);
+            CHECK(r.warnings.empty());
+            for (const auto &w : r.warnings) std::cerr << "  warning: " << w << "\n";
+            CHECK(snapshot(root) == expected);
+            for (const char *rel : timed) {
+                const bool same = statPath(root / rel).mtime == statPath(tree / rel).mtime;
+                if (!same) std::cerr << "  " << name << ": time of " << rel << " not restored\n";
+                CHECK(same);
+            }
+            CHECK(!writable(root / "ro.txt"));
+
+            // Again over the first output (read-only and hidden file included).
+            writeFile(root / "a" / "old.txt", {'c', 'h', 'a', 'n', 'g', 'e', 'd'});
+            r = extractArchive(archive, out, x);
+            CHECK(r.warnings.empty());
+            for (const auto &w : r.warnings) std::cerr << "  warning (overwrite): " << w << "\n";
+            CHECK(snapshot(root) == expected);
+
+            // Keep existing: the changed file stays.
+            makeOverwritable(root / "a" / "old.txt");
+            writeFile(root / "a" / "old.txt", {'c', 'h', 'a', 'n', 'g', 'e', 'd'});
+            x.overwrite = false;
+            r = extractArchive(archive, out, x);
+            CHECK(r.warnings.empty());
+            CHECK(readFile(root / "a" / "old.txt") == std::vector<std::uint8_t>({'c', 'h', 'a', 'n', 'g', 'e', 'd'}));
+            std::cout << "ok   " << name << "\n";
+        } catch (const std::exception &e) {
+            ++g_failures;
+            std::cerr << "FAIL " << name << ": " << e.what() << "\n";
+        }
+        removeTree(out);
+    }
+    removeTree(tree);
+
+    // The same path twice: two inputs named "same".
+    const fs::path dup = work / "dup-tree";
+    removeTree(dup);
+    const auto first = textLike(3000, 41), second = textLike(5000, 42);
+    writeFile(dup / "1" / "same" / "x.txt", first);
+    writeFile(dup / "1" / "same" / "only1.txt", textLike(100, 43));
+    writeFile(dup / "2" / "same" / "x.txt", second);
+    const fs::path archive = work / "dup.7z";
+    const fs::path out = work / "dup-out";
+    try {
+        CompressOptions o;
+        o.backend = BackendKind::Cpu;
+        createArchive(archive, {dup / "1" / "same", dup / "2" / "same"}, o);
+        ExtractOptions x;
+        x.backend = BackendKind::Cpu;
+        removeTree(out);
+        OperationResult r = extractArchive(archive, out, x);
+        CHECK(r.warnings.empty());
+        CHECK(readFile(out / "same" / "x.txt") == second);
+        CHECK(fs::exists(out / "same" / "only1.txt"));
+        removeTree(out);
+        x.overwrite = false;
+        r = extractArchive(archive, out, x);
+        CHECK(r.warnings.empty());
+        CHECK(readFile(out / "same" / "x.txt") == first);
+        std::cout << "ok   duplicate paths\n";
+    } catch (const std::exception &e) {
+        ++g_failures;
+        std::cerr << "FAIL duplicate paths: " << e.what() << "\n";
+    }
+    removeTree(out);
+    removeTree(dup);
+}
+
+// Cancel during extraction of a block of many small files, where background
+// writers hold queued files: the call ends with Cancelled (or finishes, if it
+// was faster than the first progress tick) and does not hang, and a second
+// extraction into the same folder then succeeds.
+void testExtractCancel(const fs::path &work)
+{
+    const fs::path tree = work / "cancel-tree";
+    removeTree(tree);
+    for (int i = 0; i < 600; ++i)
+        writeFile(tree / ("d" + std::to_string(i % 12)) / ("f" + std::to_string(i)), textLike(200 + std::size_t(i % 50) * 30, 300 + unsigned(i)));
+    const fs::path archive = work / "cancel.7z";
+    const fs::path out = work / "cancel-out";
+    removeTree(out);
+    try {
+        CompressOptions o;
+        o.backend = BackendKind::Cpu;
+        createArchive(archive, {tree}, o);
+        ExtractOptions x;
+        x.backend = BackendKind::Cpu;
+        x.batchSize = 256u << 10;
+        bool cancelled = false;
+        try {
+            extractArchive(archive, out, x, [](const Progress &) { return false; });
+        } catch (const Cancelled &) {
+            cancelled = true;
+        }
+        const OperationResult r = extractArchive(archive, out, x);
+        CHECK(r.warnings.empty());
+        for (const auto &w : r.warnings) std::cerr << "  warning: " << w << "\n";
+        CHECK(snapshot(out / tree.filename()) == snapshot(tree));
+        std::cout << "ok   extract cancel (" << (cancelled ? "cancelled" : "finished before the first tick") << ")\n";
+    } catch (const std::exception &e) {
+        ++g_failures;
+        std::cerr << "FAIL extract cancel: " << e.what() << "\n";
+    }
+    removeTree(out);
+    removeTree(tree);
+}
+
 void testSafePaths()
 {
     CHECK(safeRelativePath("../evil.txt").empty());
@@ -463,6 +881,47 @@ void testSafePaths()
     CHECK(safeRelativePath("a\\b\\c") == fs::path("a") / "b" / "c");
 }
 } // namespace
+
+void testGpuTimeoutFallback(const fs::path &work)
+{
+    const fs::path src = work / "gpu-timeout-src";
+    const fs::path out = work / "gpu-timeout-out";
+    const fs::path archive = work / "gpu-timeout.7z";
+    removeTree(src);
+    removeTree(out);
+    const auto data = textLike(2u << 20, 77);
+    writeFile(src / "payload.bin", data);
+    try {
+        CompressOptions o;
+        o.format = Format::SevenZip;
+        o.method = Method::Zstd;
+        o.backend = BackendKind::Cpu;
+        createArchive(archive, {src}, o);
+
+        setEnv("VYRA_GPU_DECODE_TIMEOUT_MS", "0");
+        ExtractOptions x;
+        x.backend = BackendKind::Gpu;
+        x.batchSize = 256u << 10;
+        x.testOnly = true;
+        const OperationResult tested = extractArchive(archive, out, x);
+        CHECK(tested.warnings.empty());
+        CHECK(gpuHung());
+        CHECK(createGpuBackend(0) == nullptr);
+
+        x.backend = BackendKind::Auto;
+        x.testOnly = false;
+        const OperationResult extracted = extractArchive(archive, out, x);
+        CHECK(extracted.warnings.empty());
+        CHECK(readFile(out / "gpu-timeout-src" / "payload.bin") == data);
+        std::cout << "ok   gpu timeout fallback\n";
+    } catch (const std::exception &e) {
+        ++g_failures;
+        std::cerr << "FAIL gpu timeout fallback: " << e.what() << "\n";
+    }
+    setEnv("VYRA_GPU_DECODE_TIMEOUT_MS", "");
+    removeTree(out);
+    removeTree(src);
+}
 
 int main(int argc, char **argv)
 {
@@ -478,9 +937,11 @@ int main(int argc, char **argv)
     testDeflateJoin(*cpu, pool);
     std::string reason;
     auto gpu = createGpuBackend(0, &reason);
+    testCheckedDecoding(*cpu, *cpu, "cpu");
     if (gpu) {
         testDeflateJoin(*gpu, pool);
         testFramed(*gpu);
+        testCheckedDecoding(*gpu, *cpu, "gpu");
     }
     else std::cout << "GPU tests skipped: " << reason << "\n";
 
@@ -526,8 +987,19 @@ int main(int argc, char **argv)
     testEachFile(work, large, Format::Lz4, BackendKind::Cpu, std::size_t(8) << 20, "cpu-mapped");
     testGzipConcatenation(work, fixture);
     testEachFileCancel(work);
+    testBrokenBigBlock(work, BackendKind::Cpu, "cpu");
+    if (passes.size() > 1) testBrokenBigBlock(work, BackendKind::Gpu, "gpu");
+    testLz4BatchGrid(work, *cpu, BackendKind::Cpu, "cpu");
+    if (passes.size() > 1) {
+        setEnv("VYRA_HYBRID", "0");
+        testLz4BatchGrid(work, *cpu, BackendKind::Gpu, "gpu");
+        setEnv("VYRA_HYBRID", "2");
+    }
 
     testSelectionAndCancel(work, fixture);
+    testExtractMetadata(work);
+    testExtractCancel(work);
+    if (passes.size() > 1) testGpuTimeoutFallback(work);
     if (g_failures) {
         std::cerr << g_failures << " failure(s)\n";
         return 1;
