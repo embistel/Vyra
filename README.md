@@ -11,7 +11,7 @@
 - **One-click Explorer menu (no admin rights)**:
   - Files and folders → *Vyra ▸ Compress to .7z / Compress to .zip*. The archive is written next to the selection and named after it (`<name>.7z`, or `<name> (2).7z` when that exists); a multi-selection becomes one archive named after its folder.
   - `.7z`, `.zip`, `.gz`, `.tgz`, `.lz4` → *Vyra Extract ▸ Extract Here / Extract to Folder / Test Archive*.
-  - Nothing to fill in: `.7z` uses Zstd (or LZ4, chosen in the settings window) and `.zip` uses Deflate, both at the fastest level. Vyra only asks when extracted files already exist (replace all / keep existing / cancel), and reports errors.
+  - Nothing to fill in: `.7z` uses Zstd (or LZ4, chosen in the settings window) at its fastest level, and `.zip` uses Deflate at zlib-ng level 2 (a fast level with dynamic Huffman codes). Vyra only asks when extracted files already exist (replace all / keep existing / cancel), and reports errors.
   - A menu installed by an older version of the same `Vyra.exe` is updated the next time it runs.
 - **Smart Extract Here**: straight into the folder when the archive has one top-level item, otherwise into a folder named after the archive. *Extract to Folder* always creates `<name>\`.
 - **GPU and CPU engines**: nvCOMP 6.1 on the GPU and zlib-ng / LZ4 / Zstd on all CPU cores produce the same formats (Deflate, LZ4, Zstd in batches of 64 KiB chunks); *Auto* picks the faster one for the machine and the data. Without a GPU everything runs on the CPU.
@@ -65,6 +65,14 @@ Method: every tool compresses the same input from the file cache and writes a re
 7-Zip's other presets on the same file (single runs): `7z` default (LZMA2 -mx5) 97.6 s, `zip -mx1` 80.0 s (one file is compressed by one thread), `zip` default 550 s. Against those, Vyra is 50–70× faster.
 
 **A folder of 4,043 files, 2.0 GiB** (Qt `lib` directory, warm cache): 7-Zip `7z -mx1` 7.03 s; Vyra `.7z` LZ4 1.25 s (**5.6×**), Zstd 1.12 s (6.3×), `.zip` 1.48 s (4.8×).
+
+The `.zip` figures above use zlib-ng level 1. Since 0.3.0 `.zip` uses level 2, which adds dynamic Huffman codes: smaller archives, somewhat slower (`vyra-cli bench`, median of 5 interleaved rounds):
+
+| `.zip` (Deflate) | zlib-ng 1 (before) | zlib-ng 2 (now) |
+|---|---|---|
+| Qt `lib` folder, 32 cores | 2.17 GiB/s, 24.5% | 1.89 GiB/s, 20.2% |
+| Qt `lib` folder, 8 cores | 1.11 GiB/s, 24.5% | 0.83 GiB/s, 20.2% |
+| 20 uncompressed 8-bit images (1.64 GB), 32 cores | 1.7 GiB/s, 76.7% | 1.25 GiB/s, 60.8% |
 
 - **Which engine does the work?** On this 32-core machine *Auto* picks the CPU path for these codecs: in a fresh process the GPU path first pays ~0.45 s CUDA start-up, and every byte crosses PCIe 3.0 twice. The GPU engine alone sustains 2.4–2.9 GiB/s here (warm, output discarded); it is the faster choice on CPUs with fewer cores, where Auto selects it (with the CPU compressing during CUDA start-up).
 - The speed comes as much from the I/O path as from the codecs: unbuffered archive writes (2.6 GB/s vs 0.85 GB/s through the cache), input read partly memory-mapped and partly copied with high-priority reader threads, CRC32 computed in the same pass as compression, and no teardown at exit.

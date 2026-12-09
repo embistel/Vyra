@@ -10,8 +10,9 @@
 // settings window only picks the 7z method, the engine and the language.
 namespace Settings {
 // Options for a one-click verb: 7z with the chosen method (Zstd by default),
-// zip with Deflate, gz / lz4 with their only method; fastest level, 64 KiB
-// chunks, the chosen engine.
+// zip with Deflate, gz / lz4 with their only method; the default level 1
+// (fastest for Zstd and LZ4, zlib-ng 2 for Deflate), 64 KiB chunks, the
+// chosen engine.
 vyra::CompressOptions compressOptions(vyra::Format format);
 
 vyra::Method sevenZipMethod();   // Zstd or LZ4

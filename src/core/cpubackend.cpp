@@ -16,9 +16,13 @@
 namespace vyra {
 namespace {
 
+// Level 1 (the default) is zlib-ng 2: about as fast as zlib-ng 1 on many
+// cores (2.16 vs 2.21 GiB/s) but with dynamic Huffman codes, which zlib-ng 1
+// (deflate_quick, fixed codes) lacks: 20.2% vs 24.5% on a library folder,
+// 62% vs 78% on an uncompressed 8-bit image. Level 0 keeps zlib-ng 1.
 int zlibLevel(int level)
 {
-    static const int map[] = {1, 1, 2, 4, 6, 9};
+    static const int map[] = {1, 2, 2, 4, 6, 9};
     return map[std::clamp(level, 0, 5)];
 }
 

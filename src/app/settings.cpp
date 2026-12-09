@@ -22,7 +22,7 @@ vyra::CompressOptions Settings::compressOptions(vyra::Format format)
     case vyra::Format::Gzip: o.method = vyra::Method::Deflate; break;
     case vyra::Format::Lz4: o.method = vyra::Method::LZ4; break;
     }
-    o.level = 1; // fastest: zlib-ng 1, zstd 1, LZ4 default
+    o.level = 1; // default level: zlib-ng 2 (dynamic Huffman), zstd 1, LZ4 default
     o.backend = engine();
     return o;
 }
