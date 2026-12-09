@@ -4,13 +4,13 @@
 
 | 경로 | 내용 |
 |---|---|
-| `src/core` | Qt를 쓰지 않는 C++17 코어: 백엔드, 압축 파이프라인, zip/7z/gz/lz4 리더·라이터, 스트리밍 디코더 |
+| `src/core` | UI와 무관한 C++17 코어: 백엔드, 압축 파이프라인, zip/7z/gz/lz4 리더·라이터, 스트리밍 디코더 |
 | `src/core/gpubackend.cu` | nvCOMP 배치 백엔드 (Deflate / LZ4 / Zstd, CUDA) |
 | `src/cli` | `vyra-cli` (7-Zip `7z` 명령과 비슷한 a / x / t / l / info / bench, 파일별 gz / lz4) |
-| `src/app` | 탐색기 동사 처리(`app.cpp`), 진행률 창, 설정 창, 설정 값(`settings.cpp`), 다중 선택 수집기. 압축 파일 탐색 창은 없음 |
+| `src/app` | Win32 앱: 탐색기 동사 처리(`app.cpp`), 진행률 창, 설정 창, 설정 값(`settings.cpp`, 레지스트리), 다중 선택 수집기, UI 문자열(`text.cpp`), 공용 창 도우미(`winui.cpp`). 창 배치는 `resources/windows.rc`의 대화 상자 템플릿. 압축 파일 탐색 창은 없음 |
 | `src/platform` | Windows 탐색기 통합 (HKCU 레지스트리) |
 | `tests` | `core_test.cpp`(왕복 테스트), `interop_test.py`(7-Zip·Python 호환, 엄격한 LZ4 프레임 디코더), `backend_bench.cpp` |
-| `scripts` | 빌드, 패키징, 아이콘 생성, 한국어 번역 채우기 |
+| `scripts` | 빌드, 패키징, 아이콘 생성 |
 
 ## 백엔드 인터페이스
 
@@ -119,15 +119,15 @@ nvCOMP의 청크는 각각 완결된 raw Deflate 스트림입니다. ZIP 항목�
 - 설치 프로그램은 같은 키를 HKMU에 씁니다(아래 "설치 프로그램" 참고). 아래 자동 갱신과 설정 창의 메뉴 버튼은 휴대용 사본이 쓴 사용자별 메뉴에만 적용됩니다.
 - `*\shell\Vyra`의 `VyraLayout` 값이 메뉴 구성의 버전입니다(현재 4: 구성 3에서 .zip 메뉴 글자를 줄임). 실행한 exe가 등록된 exe(첫 압축 동사의 명령에서 읽음, `registeredExecutable()`)와 같고 값이 다르면(이전 버전 설치) 다시 설치합니다. 작업을 맡는 프로세스(설정 창, 또는 다중 선택 수집이 끝난 수집자)만 하므로, 다중 선택으로 프로세스가 여러 개 떠도 한 번만 씁니다. 다른 위치의 Vyra(예: 빌드 폴더)는 남의 통합을 바꾸지 않습니다. 동사·형식을 바꾸면 `kLayout`을 올리세요.
 
-정적 동사는 선택한 파일마다 프로세스를 하나씩 띄웁니다. `singleinstance.cpp`의 수집기가 첫 프로세스를 수집자로 정하고(QLockFile) 나머지 경로를 QLocalSocket으로 받은 뒤 600 ms 동안 새 요청이 없으면 하나의 작업으로 실행합니다.
+정적 동사는 선택한 파일마다 프로세스를 하나씩 띄웁니다. `singleinstance.cpp`의 수집기가 첫 프로세스를 수집자로 정하고(사용자·동사별 뮤텍스 `Local\Vyra-collect-<SID>-<동사>`) 나머지 경로를 이름 있는 파이프(`\\.\pipe\Vyra-collect-<SID>-<동사>`, 현재 사용자만 접근, 원격 연결 거부)로 받은 뒤 600 ms 동안 새 요청이 없으면(최대 8초) 하나의 작업으로 실행합니다. 보내는 쪽은 `FlushFileBuffers`로 수집자가 다 읽었는지 확인하고, 수집자가 읽지 않고 닫았으면(수집을 막 끝낸 경우) 자기 경로를 직접 처리합니다.
 
 `app.cpp`의 동사 처리:
 
 - 동사는 대화상자 없이 `Settings::compressOptions()`(7z는 설정의 Zstd/LZ4, zip·gz는 Deflate, 수준 1, 설정의 엔진)로 압축하고, 출력 이름은 `Settings::archivePathFor()`(`<이름>.7z`, 있으면 `<이름> (2).7z`, 여러 개면 부모 폴더 이름)로 정합니다. 해제는 같은 이름 파일이 있으면 한 번만 묻습니다(`confirmOverwrite`).
 - 구성 1–2 메뉴의 동사는 숨은 옵션으로 받습니다: `--compress` → `--add-7z`, `--extract-dialog` → `--extract-folder`. MSI 메뉴는 새 MSI가 설치될 때까지 예전 동사를 부르기 때문입니다.
 - 동사 없이 경로만 받으면(exe에 끌어다 놓기, 예전 "연결 프로그램") 모두 압축 파일이면 여기에 풀기, 아니면 `.7z`로 압축합니다.
-- 동사가 끝나면 `QSettings`를 기록하고 `TerminateProcess`로 바로 끝냅니다(CLI와 같은 이유).
-- 인자가 없으면 설정 창(`settingswindow.cpp`)을 띄웁니다. 설정은 `HKCU\Software\embistel\Vyra`의 `quick/method7z`, `quick/engine`, `ui/language`에 저장합니다. 0.2의 옵션 대화상자는 7z 방식을 LZ4로 저장해 두었기 때문에, 한 번 클릭용 기본값은 새 키를 씁니다.
+- 동사가 끝나면 `TerminateProcess`로 바로 끝냅니다(CLI와 같은 이유). 설정은 바꿀 때 레지스트리에 바로 쓰므로 따로 기록할 것이 없습니다.
+- 인자가 없으면 설정 창(`settingswindow.cpp`)을 띄웁니다. 설정은 `HKCU\Software\embistel\Vyra`의 `quick\method7z`, `quick\engine`(DWORD), `ui\language`(문자열)에 저장합니다. Qt 판(QSettings)이 쓴 값도 그대로 읽습니다(숫자는 DWORD나 문자열). 0.2의 옵션 대화상자는 7z 방식을 LZ4로 저장해 두었기 때문에, 한 번 클릭용 기본값은 새 키를 씁니다.
 
 ## 설치 프로그램 (MSI)
 
@@ -166,22 +166,16 @@ nvCOMP의 청크는 각각 완결된 raw Deflate 스트림입니다. ZIP 항목�
 - `VYRA_READERS=<n>`: 7z 큰 폴더 미리 읽기 스레드 수(기본 8), `VYRA_DECODE_WORKERS=1..4`: GPU 동시 디코드 작업 수(기본 GPU 3, CPU 1), `VYRA_GPU_DECODE_TIMEOUT_MS=<ms>`: GPU 해제 배치 대기 제한 시간(기본 10000 ms; 넘기면 GPU를 비활성화하고 CPU로 대체한 뒤 CUDA 정리 없이 종료)
 - `vyra-cli bench <경로>`: 파일 캐시에서 읽고 출력은 버려 파이프라인만 측정 (AUTO/GPU/CPU)
 - `vyra_backend_bench <파일> [스레드] [MiB]`: I/O 없이 백엔드만 측정
-- `VYRA_SCREENSHOT=<폴더>`: 인자 없이 실행하면 설정 창을 `settings-window.png`로 저장하고 종료, 동사를 실행하면 진행률 창을 3분의 1 지점에서 `progress.png`로 저장(창이 뜰 만큼 큰 입력 필요). `-platform offscreen`과 `QT_QPA_FONTDIR=C:\Windows\Fonts`를 함께 쓰면 화면에 창을 띄우지 않습니다 (`platforms\qoffscreen.dll` 필요).
+- `VYRA_SCREENSHOT=<폴더>`: 인자 없이 실행하면 설정 창을 `settings-window.png`로 저장하고 종료, 동사를 실행하면 진행률 창을 3분의 1 지점에서 `progress.png`로 저장(창이 뜰 만큼 큰 입력 필요). 창은 화면에 잠깐 나타납니다(`PrintWindow`로 캡처해 WIC로 PNG 저장).
 
-## 번역
+## UI 문자열
 
-UI 원문은 영어(`tr()`), 한국어는 `translations/app_ko.ts`.
+UI 원문은 영어이고, 한국어는 코드 안의 쌍으로 둡니다: `T(L"Close", L"닫기")`(`src/app/text.h`). 번역 파일이나 빌드 단계는 없습니다. `%1`, `%2`, ...는 `Text::arg()`가 채웁니다. 대화 상자 템플릿(`resources/windows.rc`)은 배치만 정하고, 글자는 실행할 때 고른 언어로 넣습니다.
 
-```powershell
-cmake --build build --target Vyra_lupdate     # 소스에서 문자열 추출
-python scripts/fill_ko_translations.py         # 사전으로 번역 채우기 (누락 시 목록 출력)
-cmake --build build                            # app_ko.qm 생성
-```
-
-언어는 영어가 기본이고, 설정 창에서 한국어를 고를 수 있습니다. 0.3.0의 `auto`(Windows 표시 언어를 따름) 값은 영어로 읽습니다. Qt 기본 대화상자 버튼은 `qtbase_ko.qm`(패키지의 `translations\`)으로 번역됩니다.
+언어는 영어가 기본이고, 설정 창에서 한국어를 고를 수 있습니다. 0.3.0의 `auto`(Windows 표시 언어를 따름) 값은 영어로 읽습니다. 확인·취소 같은 대화 상자 버튼도 직접 지정하므로(TaskDialog 사용자 버튼) 언어를 따라갑니다.
 
 ## 호환성 원칙
 
-- C++17, Qt 6.5+ 공개 API, CUDA 12/13 + nvCOMP 5 이상(6.1 권장)
+- C++17, Win32 API(Windows 10 이상, 공용 컨트롤 6: `resources/vyra.manifest`), CUDA 12/13 + nvCOMP 5 이상(6.1 권장)
 - 코어와 CLI는 CUDA 없이도 빌드(`VYRA_WITH_CUDA=OFF`)되며 Linux 경로도 고려해 작성
 - nvCOMP DLL은 지연 로드: DLL·드라이버·GPU가 없으면 CPU 백엔드로 자동 전환

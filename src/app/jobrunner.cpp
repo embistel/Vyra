@@ -1,21 +1,21 @@
 #include "app/jobrunner.h"
 
-#include <QThread>
+#include "app/text.h"
 
-JobRunner::JobRunner(Work work, QObject *parent) : QObject(parent), m_work(std::move(work)) {}
+JobRunner::JobRunner(Work work) : m_work(std::move(work)), m_finished(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
 
 JobRunner::~JobRunner()
 {
-    if (m_thread) {
+    if (m_thread.joinable()) {
         m_cancel = true;
-        m_thread->wait();
-        delete m_thread;
+        m_thread.join();
     }
+    CloseHandle(m_finished);
 }
 
 void JobRunner::start()
 {
-    m_thread = QThread::create([this] {
+    m_thread = std::thread([this] {
         auto callback = [this](const vyra::Progress &p) {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -31,11 +31,10 @@ void JobRunner::start()
         } catch (const vyra::Cancelled &) {
             m_cancelled = true;
         } catch (const std::exception &e) {
-            m_error = QString::fromUtf8(e.what());
+            m_error = Text::widen(e.what());
         }
+        SetEvent(m_finished);
     });
-    connect(m_thread, &QThread::finished, this, &JobRunner::finished, Qt::QueuedConnection);
-    m_thread->start();
 }
 
 vyra::Progress JobRunner::latest() const

@@ -1,9 +1,10 @@
 #pragma code_page(65001)
 #include <winresrc.h>
+#include "../src/app/resource.h"
 
 // Numeric ids keep the order stable: index 0 = app icon, 1 = archive icon.
-1 ICON "app.ico"
-2 ICON "archive.ico"
+IDI_APP ICON "app.ico"
+IDI_ARCHIVE ICON "archive.ico"
 
 // Explorer menu text for the installer's registration ("@Vyra.exe,-<id>").
 // English only, like the app's default: the installer's menu cannot follow
@@ -21,4 +22,56 @@ BEGIN
     231 "Extract Here"
     232 "Extract to Folder"
     233 "Test Archive"
+END
+
+// Windows. The text is set at run time in the chosen language (app/text.h);
+// the templates only fix the layout. Sizes are dialog units.
+
+IDD_PROGRESS DIALOGEX 0, 0, 300, 152
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "Vyra"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "", IDC_P_TITLE, 10, 8, 280, 13, SS_NOPREFIX
+    LTEXT           "", IDC_P_SUBTITLE, 10, 23, 280, 9, SS_NOPREFIX | SS_PATHELLIPSIS
+    CONTROL         "", IDC_P_BAR, "msctls_progress32", 0x0, 10, 38, 280, 9
+    LTEXT           "", IDC_P_ITEM, 10, 52, 280, 9, SS_NOPREFIX | SS_PATHELLIPSIS
+    LTEXT           "", IDC_P_PROCESSED_LABEL, 10, 68, 80, 9, SS_NOPREFIX
+    LTEXT           "", IDC_P_PROCESSED, 92, 68, 198, 9, SS_NOPREFIX
+    LTEXT           "", IDC_P_SPEED_LABEL, 10, 80, 80, 9, SS_NOPREFIX
+    LTEXT           "", IDC_P_SPEED, 92, 80, 198, 9, SS_NOPREFIX
+    LTEXT           "", IDC_P_TIME_LABEL, 10, 92, 80, 9, SS_NOPREFIX
+    LTEXT           "", IDC_P_TIME, 92, 92, 198, 9, SS_NOPREFIX
+    LTEXT           "", IDC_P_RATIO_LABEL, 10, 104, 80, 9, SS_NOPREFIX
+    LTEXT           "", IDC_P_RATIO, 92, 104, 198, 9, SS_NOPREFIX
+    LTEXT           "", IDC_P_ENGINE_LABEL, 10, 116, 80, 9, SS_NOPREFIX
+    LTEXT           "", IDC_P_ENGINE, 92, 116, 198, 9, SS_NOPREFIX | SS_ENDELLIPSIS
+    PUSHBUTTON      "Cancel", IDCANCEL, 230, 132, 60, 14
+END
+
+IDD_SETTINGS DIALOGEX 0, 0, 330, 262
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "Vyra"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "", IDC_S_TITLE, 10, 8, 310, 13, SS_NOPREFIX
+    LTEXT           "", IDC_S_INTRO, 10, 24, 310, 18, SS_NOPREFIX
+    GROUPBOX        "", IDC_S_SHELL_BOX, 10, 48, 310, 76
+    LTEXT           "", IDC_S_SHELL_STATE, 18, 61, 294, 18, SS_NOPREFIX
+    PUSHBUTTON      "", IDC_S_SHELL_INSTALL, 18, 82, 112, 14
+    PUSHBUTTON      "", IDC_S_SHELL_REMOVE, 134, 82, 112, 14
+    LTEXT           "", IDC_S_SHELL_NOTE, 18, 101, 294, 18, SS_NOPREFIX
+    GROUPBOX        "", IDC_S_COMPRESS_BOX, 10, 130, 310, 100
+    LTEXT           "", IDC_S_METHOD_LABEL, 18, 145, 62, 9, SS_NOPREFIX
+    COMBOBOX        IDC_S_METHOD, 82, 143, 230, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", IDC_S_ENGINE_LABEL, 18, 163, 62, 9, SS_NOPREFIX
+    COMBOBOX        IDC_S_ENGINE, 82, 161, 230, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", IDC_S_GPU, 18, 181, 294, 18, SS_NOPREFIX
+    LTEXT           "", IDC_S_COMPAT, 18, 201, 294, 26, SS_NOPREFIX
+    LTEXT           "", IDC_S_LANGUAGE_LABEL, 10, 242, 44, 9, SS_NOPREFIX
+    COMBOBOX        IDC_S_LANGUAGE, 56, 240, 74, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", IDC_S_LANGUAGE_NOTE, 136, 238, 120, 18, SS_NOPREFIX
+    DEFPUSHBUTTON   "", IDOK, 262, 240, 58, 14
 END

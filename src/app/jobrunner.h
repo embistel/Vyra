@@ -2,47 +2,50 @@
 
 #include "core/archive.h"
 
-#include <QObject>
-#include <QString>
+#include <windows.h>
 
 #include <atomic>
 #include <functional>
 #include <mutex>
-
-class QThread;
+#include <string>
+#include <thread>
 
 // Runs one long core operation (compress / extract / test) on a worker thread.
 // The core reports progress through its callback on that thread; the latest
-// snapshot is kept here for the UI to poll, which keeps the core Qt-free.
-class JobRunner final : public QObject {
-    Q_OBJECT
+// snapshot is kept here for the window to poll.
+class JobRunner {
 public:
     using Work = std::function<vyra::OperationResult(const vyra::ProgressCallback &)>;
 
-    explicit JobRunner(Work work, QObject *parent = nullptr);
-    ~JobRunner() override;
+    explicit JobRunner(Work work);
+    ~JobRunner();
+    JobRunner(const JobRunner &) = delete;
+    JobRunner &operator=(const JobRunner &) = delete;
 
     void start();
     void cancel() { m_cancel = true; }
     bool isCancelRequested() const { return m_cancel; }
 
+    // Signalled when the work has ended (manual-reset event).
+    HANDLE finishedEvent() const { return m_finished; }
+    bool isFinished() const { return WaitForSingleObject(m_finished, 0) == WAIT_OBJECT_0; }
+
     vyra::Progress latest() const;
+    // Valid once finished.
     bool succeeded() const { return m_ok; }
     bool cancelled() const { return m_cancelled; }
-    QString error() const { return m_error; }
+    const std::wstring &error() const { return m_error; }
     const vyra::OperationResult &result() const { return m_result; }
-
-signals:
-    void finished();
 
 private:
     Work m_work;
-    QThread *m_thread = nullptr;
+    std::thread m_thread;
+    HANDLE m_finished = nullptr;
     std::atomic<bool> m_cancel{false};
     mutable std::mutex m_mutex;
     vyra::Progress m_progress;
     vyra::OperationResult m_result;
     bool m_ok = false;
     bool m_cancelled = false;
-    QString m_error;
+    std::wstring m_error;
 };

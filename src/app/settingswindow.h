@@ -1,32 +1,31 @@
 #pragma once
 
-#include <QDialog>
+#include <windows.h>
 
-class QComboBox;
-class QLabel;
-class QPushButton;
+#include <string>
+#include <thread>
 
 // What `Vyra.exe` shows when started without paths: the Explorer menu state
 // (add / refresh / remove for a portable copy), the 7z method, the
 // compression engine and the language. Changes apply at once.
-class SettingsWindow final : public QDialog {
-    Q_OBJECT
+class SettingsWindow {
 public:
-    explicit SettingsWindow(QWidget *parent = nullptr);
+    // Shows the window until it is closed.
+    static void run();
 
 private:
+    static INT_PTR CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    void init(HWND hwnd);
     void refreshShellState();
     void installShell();
     void removeShell();
     void languageChanged();
-    void fitToContents();
-    void showError(const QString &message);
+    void gpuStatusArrived(std::wstring *text);
+    void takeScreenshot();
 
-    QLabel *m_shellState = nullptr;
-    QPushButton *m_shellInstall = nullptr;
-    QPushButton *m_shellRemove = nullptr;
-    QComboBox *m_method = nullptr;
-    QComboBox *m_engine = nullptr;
-    QComboBox *m_language = nullptr;
-    QLabel *m_languageNote = nullptr;
+    HWND m_hwnd = nullptr;
+    HFONT m_titleFont = nullptr;
+    std::thread m_gpuQuery;
+    bool m_gpuKnown = false;
+    std::wstring m_screenshotFolder;
 };

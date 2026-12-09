@@ -145,13 +145,13 @@ vyra-cli bench D:\Data                           # 디스크 제외 처리량 �
 
 ## 빌드
 
-필요: Visual Studio 2022 (C++), CUDA Toolkit 12.x/13.x, Qt 6.5+ (`msvc2022_64`), Python 3 (nvCOMP 설치·테스트용), CMake 3.24+. NVIDIA GPU는 Turing(7.5) 이상.
+필요: Visual Studio 2022 (C++), CUDA Toolkit 12.x/13.x, Python 3 (nvCOMP 설치·테스트용), CMake 3.24+. NVIDIA GPU는 Turing(7.5) 이상. 앱은 UI 프레임워크 없이 Windows 기본 기능(Win32, 공용 컨트롤)만으로 창을 그립니다.
 
 ```powershell
 .\scripts\build.ps1 -InstallDependencies -Test   # nvCOMP 6.1을 .deps에 설치하고 빌드 + 테스트
 .\scripts\build.ps1 -Test                        # 이후 빌드
 .\scripts\build.ps1 -NoCuda -Test                # GPU 없이 CPU 전용 빌드
-.\scripts\package.ps1                            # out\Vyra-<버전>-win64.zip (Qt, nvCOMP, VC 런타임 포함)
+.\scripts\package.ps1                            # out\Vyra-<버전>-win64.zip (nvCOMP, VC 런타임 포함)
 .\scripts\build-msi.ps1                          # out\Vyra-<버전>-x64.msi (WiX 5.0.2 자동 설치, SHA-512 확인)
 ```
 

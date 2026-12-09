@@ -1,6 +1,5 @@
 param(
     [string]$Architecture = 'native',
-    [string]$QtRoot = $env:QT_ROOT,
     [switch]$InstallDependencies,
     [switch]$NoCuda,
     [switch]$Test,
@@ -13,13 +12,6 @@ if ($InstallDependencies -and -not $NoCuda) {
     # --upgrade replaces an older nvCOMP already there (pip --target skips existing folders otherwise).
     & python -m pip install --target "$projectDir\.deps" --no-deps --upgrade nvidia-libnvcomp-cu13==6.1.0.15
     if ($LASTEXITCODE -ne 0) { throw 'nvCOMP installation failed' }
-}
-if (-not $QtRoot) {
-    $candidate = Get-ChildItem 'C:\Qt', 'D:\Qt' -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^6\.' } | Sort-Object { [version]$_.Name } -Descending |
-        ForEach-Object { Join-Path $_.FullName 'msvc2022_64' } | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $candidate) { throw 'Qt 6 (msvc2022_64) not found. Pass -QtRoot or set QT_ROOT.' }
-    $QtRoot = $candidate
 }
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 # CUDA 13 supports Visual Studio 2022 (v17); prefer it over newer previews.
@@ -36,7 +28,7 @@ $buildDir = Join-Path $projectDir $BuildDirectory
 # result would become a string, and splatting a string passes one argument
 # per character.
 $cudaArgs = @(if ($NoCuda) { '-DVYRA_WITH_CUDA=OFF' } else { '-DVYRA_WITH_CUDA=ON', "-DCMAKE_CUDA_ARCHITECTURES=$Architecture" })
-& "$cmakeBin\cmake.exe" -S $projectDir -B $buildDir -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninjaExe" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$QtRoot" -DBUILD_TESTING=ON @cudaArgs
+& "$cmakeBin\cmake.exe" -S $projectDir -B $buildDir -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninjaExe" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON @cudaArgs
 if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
 & "$cmakeBin\cmake.exe" --build $buildDir --parallel
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }

@@ -8,7 +8,6 @@ License does not extend to them.
 |---|---|---|---|
 | [NVIDIA nvCOMP](https://developer.nvidia.com/nvcomp) 6.1 | GPU compression | NVIDIA Software License Agreement (`licenses/nvCOMP-LICENSE.txt`, `licenses/nvCOMP-NOTICE.txt` in the package) | `nvcomp64_6.dll`, redistributed in binary form as part of Vyra, not in this repository |
 | NVIDIA CUDA runtime | GPU runtime | NVIDIA CUDA EULA | statically linked `cudart_static` |
-| [Qt](https://www.qt.io/) 6 | GUI | LGPL v3 | dynamically linked DLLs, unmodified |
 | [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.2.4 | Deflate on the CPU, CRC32 | zlib License | static |
 | [LZ4](https://github.com/lz4/lz4) 1.10.0 | LZ4 on the CPU | BSD 2-Clause | static |
 | [Zstandard](https://github.com/facebook/zstd) 1.5.7 | Zstd on the CPU | BSD 3-Clause | static |
@@ -21,12 +20,6 @@ allows redistributing the binary as part of an application with material
 additional functionality. It is not covered by Vyra's MIT License and may only
 be used through Vyra. Building from source downloads it from PyPI
 (`nvidia-libnvcomp-cu13==6.1.0.15`) into the git-ignored `.deps` folder.
-
-## Qt
-
-Qt is used under the GNU Lesser General Public License v3. The Qt DLLs are
-shipped unmodified and can be replaced by the user. Qt source code is
-available from https://download.qt.io/.
 
 ## zlib-ng
 

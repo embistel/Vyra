@@ -11,6 +11,10 @@
   - English by default, for the app and its menus; Korean can be chosen in Settings (a portable copy's menu follows it, the installer's menu stays English).
   - Kept `--add-gz` / `--add-lz4` and `vyra-cli gz|lz4`, as well as legacy `--compress` / `--extract-dialog` aliases for smooth upgrades.
 
+- **No Qt: a native Win32 app**
+  - The progress window, the settings window and the prompts are now plain Win32 (dialog templates, Common Controls 6, TaskDialog). Qt and its DLLs, plugins and translation files are gone from the package.
+  - Same behavior and settings as before (`HKCU\Software\embistel\Vyra` is read as the Qt builds wrote it); Korean strings live in the code instead of a `.qm` file.
+
 - **Much faster extraction (up to ~6× faster on many-file `.7z` archives)**
   - Eliminated per-file reopen overhead (`SetFileInformationByHandle` sets timestamps and attributes on the open write handle before close).
   - Pre-creates directory trees level-by-level in parallel and offloads small files (≤ 16 MiB) to 8 writer threads while decoding continues.
@@ -39,6 +43,7 @@
 ## 주요 변경 사항 (한국어)
 
 - **탐색기 중심 재설계**: 압축 파일 브라우저·옵션 창·연결 프로그램 등록을 없애고, 우클릭 한 번으로 압축(`.7z` 기본 Zstd / `.zip`)·풀기(여기에 풀기 / 폴더로 풀기)·테스트만 수행하며 진행률 창만 띄웁니다. `Vyra.exe`를 인자 없이 실행하면 작은 설정 창이 열립니다. 앱과 메뉴는 기본이 영어이고, 설정에서 한국어를 고를 수 있습니다(휴대용 사본의 메뉴는 따라 바뀌고, 설치 프로그램의 메뉴는 영어로 남습니다).
+- **Qt 제거, 네이티브 Win32 앱**: 진행률 창·설정 창·확인 창을 Win32(대화 상자 템플릿, 공용 컨트롤 6, TaskDialog)로 다시 만들어 Qt DLL·플러그인·번역 파일이 패키지에서 빠졌습니다. 동작과 설정(`HKCU\Software\embistel\Vyra`)은 그대로이고, 한국어 문자열은 `.qm` 파일 대신 코드에 들어 있습니다.
 - **압축 해제 대폭 가속**: 파일별 재열기 제거(열린 핸들로 시각·속성 기록), 깊이별 병렬 폴더 생성, 16 MiB 이하 소형 파일 8스레드 병렬 쓰기를 적용해 4,043개 파일(2.0 GiB) `.7z` 해제를 **21–29초 → 3.4–4.8초**로 단축했습니다.
 - **zip 압축률 개선**: Deflate 기본 수준(1)이 zlib-ng 수준 1 대신 2를 씁니다(동적 허프만 부호. 수준 0은 zlib-ng 1 그대로). `.zip`·`.gz`와 CLI 기본값에 적용됩니다. Qt `lib` 폴더(2.0 GiB)에서 원본 대비 24.5% → 20.2%, 32코어 속도 2.17 → 1.89 GiB/s(8코어 1.11 → 0.83), 압축하지 않은 8비트 이미지 20개(1.64 GB)에서 76.7% → 60.8%, 1.7 → 1.25 GiB/s입니다.
 - **GPU 디코드 파이프라인 및 nvCOMP 6.1**: CUDA 초기화와 미리 읽기 중첩, 3슬롯 동시 디코드, 검사 시 GPU 내 CRC32 계산으로 대용량(45.8 GiB) `t` 검사에서 32코어 CPU 대비 **Zstd 2.21배 / LZ4 1.96배** 속도를 달성했습니다. (원본 4 GiB 이상 대형 LZ4/Zstd 블록에서 자동 선택)

@@ -2,49 +2,37 @@
 
 #include "app/jobrunner.h"
 
-#include <QDialog>
-#include <QElapsedTimer>
-
 #include <deque>
-
-class QLabel;
-class QProgressBar;
-class QPushButton;
-class QTimer;
+#include <string>
 
 struct JobOutcome {
     bool ok = false;
     bool cancelled = false;
-    QString error;
+    std::wstring error;
     vyra::OperationResult result;
 };
 
-// Modal progress window with throughput, ratio and ETA, shown only when a job
-// takes longer than a moment (quick jobs never flash a window).
-class ProgressDialog final : public QDialog {
-    Q_OBJECT
+// Progress window with throughput, ratio and ETA, shown only when a job takes
+// longer than a moment (quick jobs never flash a window). Runs `work` on a
+// worker thread and returns when it has ended.
+class ProgressDialog {
 public:
-    static JobOutcome run(QWidget *parent, const QString &title, const QString &subtitle, JobRunner::Work work);
-
-protected:
-    void reject() override;
+    static JobOutcome run(const std::wstring &title, const std::wstring &subtitle, JobRunner::Work work);
 
 private:
-    ProgressDialog(const QString &title, const QString &subtitle, QWidget *parent);
+    ProgressDialog(const std::wstring &title, const std::wstring &subtitle, JobRunner &runner);
+    static INT_PTR CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    void init(HWND hwnd);
     void refresh();
+    void requestCancel();
+    void setText(int id, const std::wstring &text);
 
-    JobRunner *m_runner = nullptr;
-    QLabel *m_title = nullptr;
-    QLabel *m_subtitle = nullptr;
-    QLabel *m_item = nullptr;
-    QLabel *m_processed = nullptr;
-    QLabel *m_speed = nullptr;
-    QLabel *m_time = nullptr;
-    QLabel *m_ratio = nullptr;
-    QLabel *m_backend = nullptr;
-    QProgressBar *m_bar = nullptr;
-    QPushButton *m_cancel = nullptr;
-    QTimer *m_timer = nullptr;
+    std::wstring m_title;
+    std::wstring m_subtitle;
+    JobRunner &m_runner;
+    HWND m_hwnd = nullptr;
+    HFONT m_titleFont = nullptr;
+    bool m_marquee = false;
     struct Sample { double seconds; std::uint64_t bytes; };
     std::deque<Sample> m_samples;
     bool m_screenshotTaken = false;

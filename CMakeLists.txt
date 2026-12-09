@@ -7,12 +7,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
-    # Static CRT is not used: nvCOMP and Qt ship against the dynamic MSVC runtime.
+    # Static CRT is not used: nvCOMP ships against the dynamic MSVC runtime.
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 endif()
 
 option(VYRA_WITH_CUDA "Build the nvCOMP GPU backend" ON)
-option(VYRA_BUILD_GUI "Build the Qt Widgets desktop app" ON)
+option(VYRA_BUILD_GUI "Build the Win32 desktop app (Vyra.exe)" ON)
 
 include(FetchContent)
 find_package(Threads REQUIRED)
@@ -116,7 +116,7 @@ if(VYRA_WITH_CUDA)
 endif()
 
 # ---------------------------------------------------------------------------
-# Core library: archive formats, pipeline and codec backends. No Qt.
+# Core library: archive formats, pipeline and codec backends.
 # ---------------------------------------------------------------------------
 add_library(vyra_core STATIC
     src/core/archive.cpp
@@ -184,11 +184,9 @@ vyra_copy_runtime(vyra_cli)
 # ---------------------------------------------------------------------------
 # Desktop app
 # ---------------------------------------------------------------------------
-if(VYRA_BUILD_GUI)
-    set(CMAKE_AUTOMOC ON)
-    set(CMAKE_AUTORCC ON)
-    find_package(QT NAMES Qt6 REQUIRED COMPONENTS Core Widgets)
-    find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Core Widgets Network LinguistTools)
+if(VYRA_BUILD_GUI AND WIN32)
+    # Plain Win32: dialog templates, comctl32 v6 (TaskDialog, visual styles)
+    # and WIC for the documentation screenshots. No UI framework to ship.
     add_executable(Vyra WIN32
         src/main.cpp
         src/app/actions.cpp
@@ -199,34 +197,27 @@ if(VYRA_BUILD_GUI)
         src/app/jobrunner.h
         src/app/progressdialog.cpp
         src/app/progressdialog.h
-        src/app/qtbridge.h
+        src/app/resource.h
         src/app/settings.cpp
         src/app/settings.h
         src/app/settingswindow.cpp
         src/app/settingswindow.h
         src/app/singleinstance.cpp
         src/app/singleinstance.h
+        src/app/text.cpp
+        src/app/text.h
+        src/app/winui.cpp
+        src/app/winui.h
         src/platform/shellintegration.cpp
         src/platform/shellintegration.h
-        resources/resources.qrc)
-    if(WIN32)
-        target_sources(Vyra PRIVATE resources/windows.rc)
-        target_link_libraries(Vyra PRIVATE Advapi32 Shell32)
-    endif()
-    target_link_libraries(Vyra PRIVATE vyra_core Qt${QT_VERSION_MAJOR}::Widgets Qt${QT_VERSION_MAJOR}::Network)
-    target_compile_definitions(Vyra PRIVATE QT_NO_CAST_FROM_ASCII QT_NO_CAST_TO_ASCII)
+        resources/windows.rc
+        resources/vyra.manifest)
+    target_link_libraries(Vyra PRIVATE vyra_core Comctl32 Ole32 Windowscodecs Dwmapi Advapi32 Shell32 User32 Gdi32)
+    target_compile_definitions(Vyra PRIVATE UNICODE _UNICODE)
     if(MSVC)
         target_compile_options(Vyra PRIVATE /W4 /permissive- /utf-8)
         target_compile_definitions(Vyra PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
-    # Korean translation: lupdate scans sources -> app_ko.ts, lrelease compiles
-    # app_ko.qm next to the executable, loaded at runtime via QTranslator.
-    qt6_add_translations(Vyra
-        TS_FILES translations/app_ko.ts
-        SOURCES src/app/actions.cpp src/app/app.cpp src/app/progressdialog.cpp src/app/settingswindow.cpp
-        LUPDATE_OPTIONS -no-obsolete
-        QM_FILES_OUTPUT_VARIABLE ko_qm_files)
-    add_dependencies(Vyra Vyra_lrelease)
     vyra_copy_runtime(Vyra)
 endif()
 
@@ -255,9 +246,8 @@ endif()
 
 include(GNUInstallDirs)
 install(TARGETS vyra_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-if(VYRA_BUILD_GUI)
+if(VYRA_BUILD_GUI AND WIN32)
     install(TARGETS Vyra RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    install(FILES ${ko_qm_files} DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 if(VYRA_WITH_CUDA AND WIN32)
     install(FILES "${NVCOMP_RUNTIME}" DESTINATION ${CMAKE_INSTALL_BINDIR})

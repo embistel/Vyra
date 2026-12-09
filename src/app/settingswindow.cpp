@@ -1,125 +1,108 @@
 #include "app/settingswindow.h"
 
-#include "app/qtbridge.h"
+#include "app/resource.h"
 #include "app/settings.h"
+#include "app/text.h"
+#include "app/winui.h"
 #include "core/backend.h"
 #include "platform/shellintegration.h"
 
-#include <QComboBox>
-#include <QCoreApplication>
-#include <QDir>
-#include <QFormLayout>
-#include <QGroupBox>
-#include <QHBoxLayout>
-#include <QIcon>
-#include <QLabel>
-#include <QMessageBox>
-#include <QPushButton>
-#include <QVBoxLayout>
+#include <commctrl.h>
 
 namespace {
-void selectData(QComboBox *box, const QVariant &value)
+constexpr UINT kGpuStatusMessage = WM_APP + 1; // lParam: std::wstring * (owned by the receiver)
+constexpr UINT_PTR kScreenshotTimer = 1;
+
+void addItem(HWND combo, const std::wstring &text, LPARAM data)
 {
-    const int i = box->findData(value);
-    if (i >= 0) box->setCurrentIndex(i);
+    const LRESULT index = SendMessageW(combo, CB_ADDSTRING, 0, LPARAM(text.c_str()));
+    SendMessageW(combo, CB_SETITEMDATA, WPARAM(index), data);
 }
 
-QLabel *noteLabel(const QString &text, QWidget *parent)
+void selectData(HWND combo, LPARAM data)
 {
-    auto *label = new QLabel(text, parent);
-    label->setObjectName(QStringLiteral("DialogSubtitle"));
-    label->setWordWrap(true);
-    return label;
-}
+    const LRESULT count = SendMessageW(combo, CB_GETCOUNT, 0, 0);
+    for (LRESULT i = 0; i < count; ++i)
+        if (SendMessageW(combo, CB_GETITEMDATA, WPARAM(i), 0) == data) SendMessageW(combo, CB_SETCURSEL, WPARAM(i), 0);
 }
 
-SettingsWindow::SettingsWindow(QWidget *parent) : QDialog(parent)
+LPARAM selectedData(HWND combo)
 {
-    setWindowTitle(QStringLiteral("Vyra"));
-    setWindowIcon(QIcon(QStringLiteral(":/icons/app.svg")));
-    setWindowFlag(Qt::WindowContextHelpButtonHint, false);
-    auto *layout = new QVBoxLayout(this);
-    layout->setContentsMargins(18, 16, 18, 14);
-    layout->setSpacing(12);
+    const LRESULT index = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    return index == CB_ERR ? -1 : LPARAM(SendMessageW(combo, CB_GETITEMDATA, WPARAM(index), 0));
+}
 
-    auto *title = new QLabel(QStringLiteral("Vyra %1").arg(QStringLiteral(VYRA_VERSION)), this);
-    title->setObjectName(QStringLiteral("DialogTitle"));
-    layout->addWidget(title);
-    layout->addWidget(noteLabel(tr("Right-click files or folders in Explorer to compress them, and archives to extract them. "
-                                   "Vyra has no window of its own: a progress window appears while it works."),
-                                this));
+void show(HWND hwnd, int id, bool visible) { ShowWindow(GetDlgItem(hwnd, id), visible ? SW_SHOW : SW_HIDE); }
+} // namespace
+
+void SettingsWindow::run()
+{
+    SettingsWindow window;
+    window.m_screenshotFolder = WinUi::environment(L"VYRA_SCREENSHOT");
+    DialogBoxParamW(WinUi::instance(), MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, proc, LPARAM(&window));
+    if (window.m_gpuQuery.joinable()) window.m_gpuQuery.join();
+}
+
+void SettingsWindow::init(HWND hwnd)
+{
+    m_hwnd = hwnd;
+    WinUi::setWindowIcon(hwnd);
+    WinUi::setTitleFont(hwnd, IDC_S_TITLE, m_titleFont, 11.25); // the template's 9 pt, 1.25 times
+    SetDlgItemTextW(hwnd, IDC_S_TITLE, L"Vyra " VYRA_VERSION_W);
+    SetDlgItemTextW(hwnd, IDC_S_INTRO,
+                    T(L"Right-click files or folders in Explorer to compress them, and archives to extract them. "
+                      L"Vyra has no window of its own: a progress window appears while it works.",
+                      L"탐색기에서 파일이나 폴더를 오른쪽 클릭해 압축하고, 압축 파일을 오른쪽 클릭해 푸세요. "
+                      L"Vyra는 따로 창이 없고, 작업하는 동안 진행률 창만 나타납니다."));
 
     // Explorer menu
-    auto *shellBox = new QGroupBox(tr("Explorer menu"), this);
-    auto *shellLayout = new QVBoxLayout(shellBox);
-    m_shellState = noteLabel(QString(), shellBox);
-    m_shellState->setObjectName(QString());
-    shellLayout->addWidget(m_shellState);
-    auto *shellButtons = new QHBoxLayout;
-    m_shellInstall = new QPushButton(shellBox);
-    m_shellRemove = new QPushButton(tr("Remove"), shellBox);
-    shellButtons->addWidget(m_shellInstall);
-    shellButtons->addWidget(m_shellRemove);
-    shellButtons->addStretch(1);
-    shellLayout->addLayout(shellButtons);
-    shellLayout->addWidget(noteLabel(tr("No administrator rights are needed. On Windows 11 the entries are under \"Show more options\"."), shellBox));
-    layout->addWidget(shellBox);
-    connect(m_shellInstall, &QPushButton::clicked, this, &SettingsWindow::installShell);
-    connect(m_shellRemove, &QPushButton::clicked, this, &SettingsWindow::removeShell);
+    SetDlgItemTextW(hwnd, IDC_S_SHELL_BOX, T(L"Explorer menu", L"탐색기 메뉴"));
+    SetDlgItemTextW(hwnd, IDC_S_SHELL_NOTE,
+                    T(L"No administrator rights are needed. On Windows 11 the entries are under \"Show more options\".",
+                      L"관리자 권한이 필요 없습니다. Windows 11에서는 \"더 많은 옵션 표시\" 아래에 있습니다."));
 
     // Compression
-    auto *compressBox = new QGroupBox(tr("Compression"), this);
-    auto *compressLayout = new QVBoxLayout(compressBox);
-    auto *form = new QFormLayout;
-    form->setHorizontalSpacing(14);
-    compressLayout->addLayout(form);
-    m_method = new QComboBox(compressBox);
-    m_method->addItem(tr("Zstd: small and fast (recommended)"), int(vyra::Method::Zstd));
-    m_method->addItem(tr("LZ4: fastest, larger archives"), int(vyra::Method::LZ4));
-    selectData(m_method, int(Settings::sevenZipMethod()));
-    form->addRow(tr(".7z method:"), m_method);
-    m_engine = new QComboBox(compressBox);
-    m_engine->addItem(tr("Automatic"), int(vyra::BackendKind::Auto));
-    m_engine->addItem(tr("GPU (NVIDIA nvCOMP)"), int(vyra::BackendKind::Gpu));
-    m_engine->addItem(tr("CPU (all cores)"), int(vyra::BackendKind::Cpu));
-    selectData(m_engine, int(Settings::engine()));
-    form->addRow(tr("Engine:"), m_engine);
-    // Wrapped notes below the form: a QFormLayout row underestimates their height.
-    const vyra::GpuStatus gpu = vyra::queryGpu();
-    compressLayout->addWidget(noteLabel(gpu.available ? tr("GPU: %1").arg(fromUtf8(gpu.description))
-                                                      : tr("GPU unavailable (%1): the CPU is used.").arg(fromUtf8(gpu.description)),
-                                        compressBox));
-    compressLayout->addWidget(noteLabel(tr(".zip uses Deflate and opens anywhere. .7z with Zstd or LZ4 opens in NanaZip, 7-Zip-zstd, "
-                                           "or the official 7-Zip with the lz4/zstd codec plugin."),
-                                        compressBox));
-    layout->addWidget(compressBox);
-    connect(m_method, &QComboBox::currentIndexChanged, this,
-            [this] { Settings::setSevenZipMethod(vyra::Method(m_method->currentData().toInt())); });
-    connect(m_engine, &QComboBox::currentIndexChanged, this,
-            [this] { Settings::setEngine(vyra::BackendKind(m_engine->currentData().toInt())); });
+    SetDlgItemTextW(hwnd, IDC_S_COMPRESS_BOX, T(L"Compression", L"압축"));
+    SetDlgItemTextW(hwnd, IDC_S_METHOD_LABEL, T(L".7z method:", L".7z 방식:"));
+    HWND method = GetDlgItem(hwnd, IDC_S_METHOD);
+    addItem(method, T(L"Zstd: small and fast (recommended)", L"Zstd: 작고 빠름 (추천)"), LPARAM(vyra::Method::Zstd));
+    addItem(method, T(L"LZ4: fastest, larger archives", L"LZ4: 가장 빠름, 파일이 더 큼"), LPARAM(vyra::Method::LZ4));
+    selectData(method, LPARAM(Settings::sevenZipMethod()));
+    SetDlgItemTextW(hwnd, IDC_S_ENGINE_LABEL, T(L"Engine:", L"엔진:"));
+    HWND engine = GetDlgItem(hwnd, IDC_S_ENGINE);
+    addItem(engine, T(L"Automatic", L"자동"), LPARAM(vyra::BackendKind::Auto));
+    addItem(engine, L"GPU (NVIDIA nvCOMP)", LPARAM(vyra::BackendKind::Gpu));
+    addItem(engine, T(L"CPU (all cores)", L"CPU (모든 코어)"), LPARAM(vyra::BackendKind::Cpu));
+    selectData(engine, LPARAM(Settings::engine()));
+    SetDlgItemTextW(hwnd, IDC_S_GPU, T(L"GPU: checking…", L"GPU: 확인 중…"));
+    SetDlgItemTextW(hwnd, IDC_S_COMPAT,
+                    T(L".zip uses Deflate and opens anywhere. .7z with Zstd or LZ4 opens in NanaZip, 7-Zip-zstd, "
+                      L"or the official 7-Zip with the lz4/zstd codec plugin.",
+                      L".zip은 Deflate를 쓰며 어디서나 열립니다. Zstd나 LZ4를 쓰는 .7z는 NanaZip, 7-Zip-zstd, "
+                      L"또는 lz4/zstd 코덱 플러그인을 넣은 공식 7-Zip에서 열립니다."));
+    // Looking for the GPU loads the CUDA driver: off the window's thread.
+    m_gpuQuery = std::thread([hwnd] {
+        const vyra::GpuStatus gpu = vyra::queryGpu();
+        const std::wstring description = Text::widen(gpu.description);
+        auto *text = new std::wstring(gpu.available ? Text::arg(T(L"GPU: %1", L"GPU: %1"), {description})
+                                                    : Text::arg(T(L"GPU unavailable (%1): the CPU is used.",
+                                                                  L"GPU를 사용할 수 없습니다 (%1). CPU를 사용합니다."),
+                                                                {description}));
+        if (!PostMessageW(hwnd, kGpuStatusMessage, 0, LPARAM(text))) delete text;
+    });
 
     // Language
-    auto *languageRow = new QHBoxLayout;
-    languageRow->addWidget(new QLabel(tr("Language:"), this));
-    m_language = new QComboBox(this);
-    m_language->addItem(QStringLiteral("English"), QStringLiteral("en"));
-    m_language->addItem(QStringLiteral("한국어"), QStringLiteral("ko"));
-    selectData(m_language, Settings::language());
-    languageRow->addWidget(m_language);
-    m_languageNote = noteLabel(QString(), this);
-    languageRow->addWidget(m_languageNote, 1);
-    layout->addLayout(languageRow);
-    connect(m_language, &QComboBox::currentIndexChanged, this, &SettingsWindow::languageChanged);
-
-    auto *buttons = new QHBoxLayout;
-    buttons->addStretch(1);
-    auto *close = new QPushButton(tr("Close"), this);
-    close->setDefault(true);
-    buttons->addWidget(close);
-    layout->addLayout(buttons);
-    connect(close, &QPushButton::clicked, this, &QDialog::accept);
+    SetDlgItemTextW(hwnd, IDC_S_LANGUAGE_LABEL, T(L"Language:", L"언어:"));
+    HWND language = GetDlgItem(hwnd, IDC_S_LANGUAGE);
+    addItem(language, L"English", 0);
+    addItem(language, L"한국어", 1);
+    SendMessageW(language, CB_SETCURSEL, Settings::koreanUi() ? 1 : 0, 0);
+    SetDlgItemTextW(hwnd, IDOK, T(L"Close", L"닫기"));
 
     refreshShellState();
+    // Focus on Close: Enter must not change the Explorer menu.
+    SetFocus(GetDlgItem(hwnd, IDOK));
+    if (!m_screenshotFolder.empty()) SetTimer(hwnd, kScreenshotTimer, 500, nullptr);
 }
 
 void SettingsWindow::refreshShellState()
@@ -127,67 +110,122 @@ void SettingsWindow::refreshShellState()
     if (ShellIntegration::isInstallerManaged()) {
         if (ShellIntegration::hasPortableMenu()) {
             // HKCU wins over HKLM: a portable copy's menu hides the installer's.
-            m_shellState->setText(tr("Installed by the Vyra installer, but a per-user menu from a portable copy hides it."));
-            m_shellRemove->setText(tr("Remove the per-user menu"));
-            m_shellRemove->setVisible(true);
+            SetDlgItemTextW(m_hwnd, IDC_S_SHELL_STATE,
+                            T(L"Installed by the Vyra installer, but a per-user menu from a portable copy hides it.",
+                              L"Vyra 설치 프로그램이 설치했지만, 휴대용 Vyra가 만든 사용자별 메뉴가 그것을 가리고 있습니다."));
+            SetDlgItemTextW(m_hwnd, IDC_S_SHELL_REMOVE, T(L"Remove the per-user menu", L"사용자별 메뉴 제거"));
+            show(m_hwnd, IDC_S_SHELL_REMOVE, true);
         } else {
-            m_shellState->setText(tr("Installed by the Vyra installer. Change or remove it in Windows Installed apps."));
-            m_shellRemove->setVisible(false);
+            SetDlgItemTextW(m_hwnd, IDC_S_SHELL_STATE,
+                            T(L"Installed by the Vyra installer. Change or remove it in Windows Installed apps.",
+                              L"Vyra 설치 프로그램이 설치했습니다. 바꾸거나 제거하려면 Windows의 설치된 앱을 사용하세요."));
+            show(m_hwnd, IDC_S_SHELL_REMOVE, false);
         }
-        m_shellInstall->setVisible(false);
-        fitToContents();
+        show(m_hwnd, IDC_S_SHELL_INSTALL, false);
         return;
     }
     const bool installed = ShellIntegration::isInstalled();
-    const QString registered = ShellIntegration::registeredExecutable();
-    const bool ours = registered.compare(QDir::toNativeSeparators(QCoreApplication::applicationFilePath()), Qt::CaseInsensitive) == 0;
+    const std::wstring registered = ShellIntegration::registeredExecutable();
+    const bool ours = ShellIntegration::isRegisteredExecutable(WinUi::executablePath());
+    std::wstring state;
     if (!installed)
-        m_shellState->setText(tr("Not installed."));
-    else if (ours || registered.isEmpty())
-        m_shellState->setText(tr("Installed for the current user."));
+        state = T(L"Not installed.", L"설치되지 않았습니다.");
+    else if (ours || registered.empty())
+        state = T(L"Installed for the current user.", L"현재 사용자용으로 설치되어 있습니다.");
     else
-        m_shellState->setText(tr("Installed for another copy of Vyra:\n%1").arg(registered));
-    m_shellInstall->setText(!installed ? tr("Add to the Explorer menu") : ours ? tr("Refresh") : tr("Use this copy"));
-    m_shellInstall->setVisible(true);
-    m_shellRemove->setText(tr("Remove"));
-    m_shellRemove->setVisible(installed);
-    fitToContents();
-}
-
-// Fixed width; the height follows the wrapped text (a dialog's size hint
-// ignores height-for-width, which squeezed the rows).
-void SettingsWindow::fitToContents()
-{
-    constexpr int kWidth = 580;
-    const int height = heightForWidth(kWidth);
-    setFixedSize(kWidth, height > 0 ? height : sizeHint().height());
+        state = Text::arg(T(L"Installed for another copy of Vyra:\n%1", L"다른 위치의 Vyra로 설치되어 있습니다:\n%1"), {registered});
+    SetDlgItemTextW(m_hwnd, IDC_S_SHELL_STATE, state.c_str());
+    SetDlgItemTextW(m_hwnd, IDC_S_SHELL_INSTALL, !installed ? T(L"Add to the Explorer menu", L"탐색기 메뉴에 추가")
+                                                 : ours     ? T(L"Refresh", L"새로 고침")
+                                                            : T(L"Use this copy", L"이 Vyra로 바꾸기"));
+    show(m_hwnd, IDC_S_SHELL_INSTALL, true);
+    SetDlgItemTextW(m_hwnd, IDC_S_SHELL_REMOVE, T(L"Remove", L"제거"));
+    show(m_hwnd, IDC_S_SHELL_REMOVE, installed);
 }
 
 void SettingsWindow::installShell()
 {
-    QString error;
-    if (!ShellIntegration::install(QCoreApplication::applicationFilePath(), Settings::koreanUi(), &error)) showError(error);
+    std::wstring error;
+    if (!ShellIntegration::install(WinUi::executablePath(), Settings::koreanUi(), &error)) WinUi::showError(m_hwnd, L"Vyra", error);
     refreshShellState();
 }
 
 void SettingsWindow::removeShell()
 {
-    QString error;
-    if (!ShellIntegration::uninstall(&error)) showError(error);
+    std::wstring error;
+    if (!ShellIntegration::uninstall(&error)) WinUi::showError(m_hwnd, L"Vyra", error);
     refreshShellState();
 }
 
 void SettingsWindow::languageChanged()
 {
-    const QString code = m_language->currentData().toString();
-    Settings::setLanguage(code);
+    const bool korean = selectedData(GetDlgItem(m_hwnd, IDC_S_LANGUAGE)) == 1;
+    Settings::setLanguage(korean ? L"ko" : L"en");
     // This copy's menu follows the app language; an MSI menu is in English.
-    const QString exe = QCoreApplication::applicationFilePath();
-    if (ShellIntegration::hasPortableMenu() &&
-        ShellIntegration::registeredExecutable().compare(QDir::toNativeSeparators(exe), Qt::CaseInsensitive) == 0)
-        ShellIntegration::install(exe, Settings::koreanUi());
-    m_languageNote->setText(tr("Applies the next time Vyra starts."));
-    fitToContents();
+    const std::wstring exe = WinUi::executablePath();
+    if (ShellIntegration::hasPortableMenu() && ShellIntegration::isRegisteredExecutable(exe)) ShellIntegration::install(exe, korean);
+    SetDlgItemTextW(m_hwnd, IDC_S_LANGUAGE_NOTE, T(L"Applies the next time Vyra starts.", L"다음에 Vyra를 실행할 때 적용됩니다."));
 }
 
-void SettingsWindow::showError(const QString &message) { QMessageBox::critical(this, QStringLiteral("Vyra"), message); }
+void SettingsWindow::gpuStatusArrived(std::wstring *text)
+{
+    SetDlgItemTextW(m_hwnd, IDC_S_GPU, text->c_str());
+    delete text;
+    m_gpuKnown = true;
+}
+
+// Documentation aid: VYRA_SCREENSHOT=<dir> saves this window as a PNG (once
+// the GPU line is known, or after 5 s) and closes it.
+void SettingsWindow::takeScreenshot()
+{
+    static int ticks = 0;
+    if (!m_gpuKnown && ++ticks < 10) return;
+    KillTimer(m_hwnd, kScreenshotTimer);
+    UpdateWindow(m_hwnd);
+    WinUi::saveWindowPng(m_hwnd, vyra::fs::path(m_screenshotFolder) / L"settings-window.png");
+    EndDialog(m_hwnd, IDOK);
+}
+
+INT_PTR CALLBACK SettingsWindow::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    auto *self = reinterpret_cast<SettingsWindow *>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    switch (msg) {
+    case WM_INITDIALOG:
+        SetWindowLongPtrW(hwnd, DWLP_USER, lp);
+        reinterpret_cast<SettingsWindow *>(lp)->init(hwnd);
+        return FALSE; // focus set by init()
+    case kGpuStatusMessage:
+        if (self) self->gpuStatusArrived(reinterpret_cast<std::wstring *>(lp));
+        else delete reinterpret_cast<std::wstring *>(lp);
+        return TRUE;
+    case WM_TIMER:
+        if (self && wp == kScreenshotTimer) self->takeScreenshot();
+        return TRUE;
+    case WM_COMMAND:
+        if (!self) return FALSE;
+        switch (LOWORD(wp)) {
+        case IDOK:
+        case IDCANCEL: EndDialog(hwnd, IDOK); return TRUE;
+        case IDC_S_SHELL_INSTALL: if (HIWORD(wp) == BN_CLICKED) self->installShell(); return TRUE;
+        case IDC_S_SHELL_REMOVE: if (HIWORD(wp) == BN_CLICKED) self->removeShell(); return TRUE;
+        case IDC_S_METHOD:
+            if (HIWORD(wp) == CBN_SELCHANGE) Settings::setSevenZipMethod(vyra::Method(selectedData(HWND(lp))));
+            return TRUE;
+        case IDC_S_ENGINE:
+            if (HIWORD(wp) == CBN_SELCHANGE) Settings::setEngine(vyra::BackendKind(selectedData(HWND(lp))));
+            return TRUE;
+        case IDC_S_LANGUAGE:
+            if (HIWORD(wp) == CBN_SELCHANGE) self->languageChanged();
+            return TRUE;
+        }
+        return FALSE;
+    case WM_DPICHANGED: return WinUi::handleDpiChange(hwnd);
+    case WinUi::kRefreshTitleFont:
+        if (self) WinUi::setTitleFont(hwnd, IDC_S_TITLE, self->m_titleFont, 11.25);
+        return TRUE;
+    case WM_DESTROY:
+        if (self && self->m_titleFont) DeleteObject(self->m_titleFont);
+        return FALSE;
+    }
+    return FALSE;
+}

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QString>
+#include <string>
 
 // Windows Explorer integration for the current user (HKCU, no admin rights):
 //  * every file and folder: "Vyra" cascade -> Compress to .7z, Compress to
@@ -15,8 +15,8 @@
 // Windows Installer: install()/uninstall() below are only for the app's own
 // per-user menu (portable copies).
 namespace ShellIntegration {
-bool install(const QString &executable, bool korean, QString *error = nullptr);
-bool uninstall(QString *error = nullptr);
+bool install(const std::wstring &executable, bool korean, std::wstring *error = nullptr);
+bool uninstall(std::wstring *error = nullptr);
 bool isInstalled();          // any per-user (HKCU) menu
 bool isMachineInstalled();   // the per-machine MSI's menu (HKLM)
 bool isInstallerManaged();   // the menu comes from the MSI (per machine or per user)
@@ -26,7 +26,9 @@ bool hasPortableMenu();
 // Installed for `executable` by an older version whose menus differ from the
 // current ones (install() refreshes it). Another copy's integration is not
 // this executable's to change.
-bool isOutdated(const QString &executable);
+bool isOutdated(const std::wstring &executable);
 // The executable the per-user menu runs, or "" when there is none.
-QString registeredExecutable();
+std::wstring registeredExecutable();
+// The per-user menu runs `executable` (compared case-insensitively).
+bool isRegisteredExecutable(const std::wstring &executable);
 }

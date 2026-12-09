@@ -145,13 +145,13 @@ Options: `-m lz4|zstd|deflate|store`, `-l 0-5`, `--gpu`/`--cpu`, `--chunk 64k`, 
 
 ## Build
 
-Requirements: Visual Studio 2022 (C++), CUDA Toolkit 12.x/13.x, Qt 6.5+ (`msvc2022_64`), Python 3 (installs nvCOMP, runs tests), CMake 3.24+. GPU: NVIDIA Turing (7.5) or newer.
+Requirements: Visual Studio 2022 (C++), CUDA Toolkit 12.x/13.x, Python 3 (installs nvCOMP, runs tests), CMake 3.24+. GPU: NVIDIA Turing (7.5) or newer. The app needs no UI framework: its windows use only what Windows provides (Win32 and Common Controls).
 
 ```powershell
 .\scripts\build.ps1 -InstallDependencies -Test   # installs nvCOMP 6.1 into .deps, builds, tests
 .\scripts\build.ps1 -Test                        # later builds
 .\scripts\build.ps1 -NoCuda -Test                # CPU-only build, no CUDA needed
-.\scripts\package.ps1                            # out\Vyra-<version>-win64.zip (Qt, nvCOMP, VC runtime)
+.\scripts\package.ps1                            # out\Vyra-<version>-win64.zip (nvCOMP, VC runtime)
 .\scripts\build-msi.ps1                          # out\Vyra-<version>-x64.msi (WiX 5.0.2, fetched and SHA-512-checked)
 ```
 

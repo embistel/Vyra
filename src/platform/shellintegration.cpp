@@ -1,211 +1,206 @@
 #include "platform/shellintegration.h"
 
-#ifdef Q_OS_WIN
-#include <QDir>
-#include <QStringList>
-
 #include <windows.h>
 #include <shlobj.h>
 
+#include <vector>
+
 namespace {
-const QString kClasses = QStringLiteral("Software\\Classes\\");
-const QString kProgId = QStringLiteral("Vyra.Archive");
+const std::wstring kClasses = L"Software\\Classes\\";
+const std::wstring kProgId = L"Vyra.Archive";
 // Version of the verbs and file types below; bump it when they change so
 // isOutdated() lets existing installs pick the change up.
-const QString kLayoutValue = QStringLiteral("VyraLayout");
-const QString kInstallerValue = QStringLiteral("VyraInstaller"); // "msi" on menus the MSI wrote
+const std::wstring kLayoutValue = L"VyraLayout";
+const std::wstring kInstallerValue = L"VyraInstaller"; // "msi" on menus the MSI wrote
 constexpr int kLayout = 4; // 2: gz / tgz / lz4; 3: one-click verbs only, no "Open with"; 4: shorter .zip verb
-const QStringList kArchiveExtensions = {QStringLiteral(".7z"), QStringLiteral(".zip"), QStringLiteral(".gz"),
-                                        QStringLiteral(".tgz"), QStringLiteral(".lz4")};
+const std::vector<std::wstring> kArchiveExtensions = {L".7z", L".zip", L".gz", L".tgz", L".lz4"};
 // First compress verb, whose command names the registered executable:
 // layouts 3-4 and layouts 1-2.
-const QStringList kFirstVerbCommands = {QStringLiteral("*\\shell\\Vyra\\shell\\10add7z\\command"),
-                                        QStringLiteral("*\\shell\\Vyra\\shell\\10compress\\command")};
+const std::vector<std::wstring> kFirstVerbCommands = {L"*\\shell\\Vyra\\shell\\10add7z\\command",
+                                                      L"*\\shell\\Vyra\\shell\\10compress\\command"};
 // Keys owned by Vyra (removed on install and uninstall), relative to
 // Software\Classes. The last two only exist on menus of layout 1-2.
-const QStringList kOwnedKeys = {
-    QStringLiteral("*\\shell\\Vyra"),
-    QStringLiteral("Directory\\shell\\Vyra"),
-    QStringLiteral("SystemFileAssociations\\.7z\\shell\\VyraExtract"),
-    QStringLiteral("SystemFileAssociations\\.zip\\shell\\VyraExtract"),
-    QStringLiteral("SystemFileAssociations\\.gz\\shell\\VyraExtract"),
-    QStringLiteral("SystemFileAssociations\\.tgz\\shell\\VyraExtract"),
-    QStringLiteral("SystemFileAssociations\\.lz4\\shell\\VyraExtract"),
-    QStringLiteral("Vyra.Archive"),
-    QStringLiteral("Applications\\Vyra.exe"),
+const std::vector<std::wstring> kOwnedKeys = {
+    L"*\\shell\\Vyra",
+    L"Directory\\shell\\Vyra",
+    L"SystemFileAssociations\\.7z\\shell\\VyraExtract",
+    L"SystemFileAssociations\\.zip\\shell\\VyraExtract",
+    L"SystemFileAssociations\\.gz\\shell\\VyraExtract",
+    L"SystemFileAssociations\\.tgz\\shell\\VyraExtract",
+    L"SystemFileAssociations\\.lz4\\shell\\VyraExtract",
+    L"Vyra.Archive",
+    L"Applications\\Vyra.exe",
 };
 
-bool setValue(const QString &subkey, const QString &name, const QString &value, QString *error)
+std::wstring registryError(const wchar_t *what, LONG result, const std::wstring &path)
 {
-    const QString path = kClasses + subkey;
+    return std::wstring(what) + L" (" + std::to_wstring(result) + L"): " + path;
+}
+
+bool setValue(const std::wstring &subkey, const std::wstring &name, const std::wstring &value, std::wstring *error)
+{
+    const std::wstring path = kClasses + subkey;
     HKEY key = nullptr;
-    LONG result = RegCreateKeyExW(HKEY_CURRENT_USER, reinterpret_cast<LPCWSTR>(path.utf16()), 0, nullptr, 0,
-                                  KEY_WRITE, nullptr, &key, nullptr);
+    LONG result = RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr);
     if (result == ERROR_SUCCESS) {
-        result = RegSetValueExW(key, name.isEmpty() ? nullptr : reinterpret_cast<LPCWSTR>(name.utf16()), 0, REG_SZ,
-                                reinterpret_cast<const BYTE *>(value.utf16()), DWORD((value.size() + 1) * sizeof(wchar_t)));
+        result = RegSetValueExW(key, name.empty() ? nullptr : name.c_str(), 0, REG_SZ,
+                                reinterpret_cast<const BYTE *>(value.c_str()), DWORD((value.size() + 1) * sizeof(wchar_t)));
         RegCloseKey(key);
     }
-    if (result != ERROR_SUCCESS && error) *error = QStringLiteral("Registry write failed (%1): %2").arg(result).arg(path);
+    if (result != ERROR_SUCCESS && error) *error = registryError(L"Registry write failed", result, path);
     return result == ERROR_SUCCESS;
 }
 
-bool removeTree(const QString &subkey, QString *error)
+bool removeTree(const std::wstring &subkey, std::wstring *error)
 {
-    const QString path = kClasses + subkey;
-    const LONG result = RegDeleteTreeW(HKEY_CURRENT_USER, reinterpret_cast<LPCWSTR>(path.utf16()));
+    const std::wstring path = kClasses + subkey;
+    const LONG result = RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str());
     if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND) {
-        if (error) *error = QStringLiteral("Registry delete failed (%1): %2").arg(result).arg(path);
+        if (error) *error = registryError(L"Registry delete failed", result, path);
         return false;
     }
     return true;
 }
 
-bool removeValue(const QString &subkey, const QString &name)
+void removeValue(const std::wstring &subkey, const std::wstring &name)
 {
-    const QString path = kClasses + subkey;
+    const std::wstring path = kClasses + subkey;
     HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, reinterpret_cast<LPCWSTR>(path.utf16()), 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
-        return true;
-    RegDeleteValueW(key, reinterpret_cast<LPCWSTR>(name.utf16()));
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+    RegDeleteValueW(key, name.c_str());
     RegCloseKey(key);
-    return true;
 }
 
-QString readValue(const QString &subkey, const QString &name, HKEY root = HKEY_CURRENT_USER)
+std::wstring readValue(const std::wstring &subkey, const std::wstring &name, HKEY root = HKEY_CURRENT_USER)
 {
-    const QString path = kClasses + subkey;
+    const std::wstring path = kClasses + subkey;
     wchar_t buffer[2048];
     DWORD size = sizeof(buffer);
-    if (RegGetValueW(root, reinterpret_cast<LPCWSTR>(path.utf16()),
-                     name.isEmpty() ? nullptr : reinterpret_cast<LPCWSTR>(name.utf16()), RRF_RT_REG_SZ, nullptr, buffer,
-                     &size) != ERROR_SUCCESS)
+    if (RegGetValueW(root, path.c_str(), name.empty() ? nullptr : name.c_str(), RRF_RT_REG_SZ, nullptr, buffer, &size) != ERROR_SUCCESS)
         return {};
-    return QString::fromWCharArray(buffer);
+    return buffer;
 }
 
-bool keyExists(HKEY root, const QString &subkey)
+bool keyExists(HKEY root, const std::wstring &subkey)
 {
     HKEY key = nullptr;
-    const QString path = kClasses + subkey;
-    const LONG result = RegOpenKeyExW(root, reinterpret_cast<LPCWSTR>(path.utf16()), 0, KEY_READ, &key);
+    const std::wstring path = kClasses + subkey;
+    const LONG result = RegOpenKeyExW(root, path.c_str(), 0, KEY_READ, &key);
     if (key) RegCloseKey(key);
     return result == ERROR_SUCCESS;
 }
 
+std::wstring nativeSeparators(std::wstring path)
+{
+    for (wchar_t &c : path)
+        if (c == L'/') c = L'\\';
+    return path;
+}
+
+bool sameFile(const std::wstring &a, const std::wstring &b)
+{
+    return !a.empty() && CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
 struct Verb {
-    QString key;
-    QString text;
-    QString arguments;
+    std::wstring key;
+    std::wstring text;
+    std::wstring arguments;
 };
 
-bool addCascade(const QString &base, const QString &title, const QString &icon, const QList<Verb> &verbs,
-                const QString &quotedExe, QString *error)
+bool addCascade(const std::wstring &base, const std::wstring &title, const std::wstring &icon, const std::vector<Verb> &verbs,
+                const std::wstring &quotedExe, std::wstring *error)
 {
-    bool ok = setValue(base, QStringLiteral("MUIVerb"), title, error);
-    ok &= setValue(base, QStringLiteral("Icon"), icon, error);
-    ok &= setValue(base, QStringLiteral("SubCommands"), QString(), error);
+    bool ok = setValue(base, L"MUIVerb", title, error);
+    ok &= setValue(base, L"Icon", icon, error);
+    ok &= setValue(base, L"SubCommands", std::wstring(), error);
     for (const Verb &v : verbs) {
-        const QString key = base + QStringLiteral("\\shell\\") + v.key;
-        ok &= setValue(key, QStringLiteral("MUIVerb"), v.text, error);
-        ok &= setValue(key + QStringLiteral("\\command"), {}, quotedExe + u' ' + v.arguments, error);
+        const std::wstring key = base + L"\\shell\\" + v.key;
+        ok &= setValue(key, L"MUIVerb", v.text, error);
+        ok &= setValue(key + L"\\command", {}, quotedExe + L' ' + v.arguments, error);
     }
     return ok;
 }
 } // namespace
 
-bool ShellIntegration::install(const QString &executable, bool korean, QString *error)
+bool ShellIntegration::install(const std::wstring &executable, bool korean, std::wstring *error)
 {
     if (error) error->clear();
     // Start from a clean state so renamed verbs and the "Open with" entries
     // of older versions disappear.
-    for (const QString &key : kOwnedKeys) removeTree(key, nullptr);
-    for (const QString &ext : kArchiveExtensions) removeValue(ext + QStringLiteral("\\OpenWithProgids"), kProgId);
-    const QString exe = QDir::toNativeSeparators(executable);
-    const QString quoted = u'"' + exe + u'"';
-    const QString appIcon = quoted + QStringLiteral(",0");
-    const QString archiveIcon = quoted + QStringLiteral(",1");
-    auto t = [korean](const char *en, const char *ko) { return korean ? QString::fromUtf8(ko) : QString::fromUtf8(en); };
+    for (const std::wstring &key : kOwnedKeys) removeTree(key, nullptr);
+    for (const std::wstring &ext : kArchiveExtensions) removeValue(ext + L"\\OpenWithProgids", kProgId);
+    const std::wstring exe = nativeSeparators(executable);
+    const std::wstring quoted = L'"' + exe + L'"';
+    const std::wstring appIcon = quoted + L",0";
+    const std::wstring archiveIcon = quoted + L",1";
+    auto t = [korean](const wchar_t *en, const wchar_t *ko) { return std::wstring(korean ? ko : en); };
 
     // A multi-selection becomes one archive next to it (singleinstance.cpp).
-    const QList<Verb> compressVerbs = {
-        {QStringLiteral("10add7z"), t("Compress to .7z", "7z로 압축"), QStringLiteral("--add-7z \"%1\"")},
-        {QStringLiteral("20addzip"), t("Compress to .zip", "ZIP으로 압축"), QStringLiteral("--add-zip \"%1\"")},
+    const std::vector<Verb> compressVerbs = {
+        {L"10add7z", t(L"Compress to .7z", L"7z로 압축"), L"--add-7z \"%1\""},
+        {L"20addzip", t(L"Compress to .zip", L"ZIP으로 압축"), L"--add-zip \"%1\""},
     };
-    const QList<Verb> extractVerbs = {
-        {QStringLiteral("10here"), t("Extract Here", "여기에 풀기"), QStringLiteral("--extract-here \"%1\"")},
-        {QStringLiteral("20folder"), t("Extract to Folder", "폴더를 만들어 풀기"), QStringLiteral("--extract-folder \"%1\"")},
-        {QStringLiteral("30test"), t("Test Archive", "압축 파일 테스트"), QStringLiteral("--test \"%1\"")},
+    const std::vector<Verb> extractVerbs = {
+        {L"10here", t(L"Extract Here", L"여기에 풀기"), L"--extract-here \"%1\""},
+        {L"20folder", t(L"Extract to Folder", L"폴더를 만들어 풀기"), L"--extract-folder \"%1\""},
+        {L"30test", t(L"Test Archive", L"압축 파일 테스트"), L"--test \"%1\""},
     };
     bool ok = true;
-    ok &= addCascade(QStringLiteral("*\\shell\\Vyra"), QStringLiteral("Vyra"), appIcon, compressVerbs, quoted, error);
-    ok &= addCascade(QStringLiteral("Directory\\shell\\Vyra"), QStringLiteral("Vyra"), appIcon, compressVerbs, quoted, error);
-    ok &= setValue(QStringLiteral("*\\shell\\Vyra"), kLayoutValue, QString::number(kLayout), error);
-    for (const QString &ext : kArchiveExtensions)
-        ok &= addCascade(QStringLiteral("SystemFileAssociations\\") + ext + QStringLiteral("\\shell\\VyraExtract"),
-                         t("Vyra Extract", "Vyra 압축 풀기"), archiveIcon, extractVerbs, quoted, error);
+    ok &= addCascade(L"*\\shell\\Vyra", L"Vyra", appIcon, compressVerbs, quoted, error);
+    ok &= addCascade(L"Directory\\shell\\Vyra", L"Vyra", appIcon, compressVerbs, quoted, error);
+    ok &= setValue(L"*\\shell\\Vyra", kLayoutValue, std::to_wstring(kLayout), error);
+    for (const std::wstring &ext : kArchiveExtensions)
+        ok &= addCascade(L"SystemFileAssociations\\" + ext + L"\\shell\\VyraExtract", t(L"Vyra Extract", L"Vyra 압축 풀기"),
+                         archiveIcon, extractVerbs, quoted, error);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return ok;
 }
 
-bool ShellIntegration::uninstall(QString *error)
+bool ShellIntegration::uninstall(std::wstring *error)
 {
     if (error) error->clear();
     bool ok = true;
-    for (const QString &key : kOwnedKeys) ok &= removeTree(key, error);
-    for (const QString &ext : kArchiveExtensions) removeValue(ext + QStringLiteral("\\OpenWithProgids"), kProgId);
+    for (const std::wstring &key : kOwnedKeys) ok &= removeTree(key, error);
+    for (const std::wstring &ext : kArchiveExtensions) removeValue(ext + L"\\OpenWithProgids", kProgId);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return ok;
 }
 
-bool ShellIntegration::isInstalled() { return keyExists(HKEY_CURRENT_USER, QStringLiteral("*\\shell\\Vyra")); }
-bool ShellIntegration::isMachineInstalled() { return keyExists(HKEY_LOCAL_MACHINE, QStringLiteral("*\\shell\\Vyra")); }
+bool ShellIntegration::isInstalled() { return keyExists(HKEY_CURRENT_USER, L"*\\shell\\Vyra"); }
+bool ShellIntegration::isMachineInstalled() { return keyExists(HKEY_LOCAL_MACHINE, L"*\\shell\\Vyra"); }
 
 bool ShellIntegration::isInstallerManaged()
 {
-    return isMachineInstalled() || readValue(QStringLiteral("*\\shell\\Vyra"), kInstallerValue) == QStringLiteral("msi");
+    return isMachineInstalled() || readValue(L"*\\shell\\Vyra", kInstallerValue) == L"msi";
 }
 
 bool ShellIntegration::hasPortableMenu()
 {
-    return isInstalled() && readValue(QStringLiteral("*\\shell\\Vyra"), kInstallerValue).isEmpty();
+    return isInstalled() && readValue(L"*\\shell\\Vyra", kInstallerValue).empty();
 }
 
-bool ShellIntegration::isOutdated(const QString &executable)
+bool ShellIntegration::isOutdated(const std::wstring &executable)
 {
     // Only the app's own menu: an MSI menu is updated by the next MSI.
-    if (!hasPortableMenu() || readValue(QStringLiteral("*\\shell\\Vyra"), kLayoutValue) == QString::number(kLayout)) return false;
-    return registeredExecutable().compare(QDir::toNativeSeparators(executable), Qt::CaseInsensitive) == 0;
+    if (!hasPortableMenu() || readValue(L"*\\shell\\Vyra", kLayoutValue) == std::to_wstring(kLayout)) return false;
+    return isRegisteredExecutable(executable);
 }
 
-QString ShellIntegration::registeredExecutable()
+std::wstring ShellIntegration::registeredExecutable()
 {
-    for (const QString &key : kFirstVerbCommands) {
-        const QString command = readValue(key, {});
+    for (const std::wstring &key : kFirstVerbCommands) {
+        const std::wstring command = readValue(key, {});
         // "<exe>" --verb "%1"
-        if (command.startsWith(u'"')) {
-            const qsizetype end = command.indexOf(u'"', 1);
-            if (end > 1) return command.mid(1, end - 1);
+        if (!command.empty() && command.front() == L'"') {
+            const std::size_t end = command.find(L'"', 1);
+            if (end != std::wstring::npos && end > 1) return command.substr(1, end - 1);
         }
     }
     return {};
 }
 
-#else
-bool ShellIntegration::install(const QString &, bool, QString *error)
+bool ShellIntegration::isRegisteredExecutable(const std::wstring &executable)
 {
-    if (error) *error = QStringLiteral("Explorer integration is only available on Windows.");
-    return false;
+    return sameFile(registeredExecutable(), nativeSeparators(executable));
 }
-bool ShellIntegration::uninstall(QString *error)
-{
-    if (error) *error = QStringLiteral("Explorer integration is only available on Windows.");
-    return false;
-}
-bool ShellIntegration::isInstalled() { return false; }
-bool ShellIntegration::isMachineInstalled() { return false; }
-bool ShellIntegration::isOutdated(const QString &) { return false; }
-QString ShellIntegration::registeredExecutable() { return {}; }
-bool ShellIntegration::isInstallerManaged() { return false; }
-bool ShellIntegration::hasPortableMenu() { return false; }
-#endif

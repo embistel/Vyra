@@ -1,7 +1,9 @@
 #pragma once
 
-class QApplication;
+#include <string>
+#include <vector>
 
 namespace App {
-int run(QApplication &application);
+// `arguments` without the program name.
+int run(const std::vector<std::wstring> &arguments);
 }

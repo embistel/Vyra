@@ -1,6 +1,5 @@
 param(
     [string]$BuildDirectory = 'build',
-    [string]$QtBin,
     [string]$OutDirectory = 'out',
     [switch]$SkipPackage   # reuse the files staged by an earlier package.ps1 run
 )
@@ -46,7 +45,6 @@ $uiExtension = Join-Path (Get-NuGetPackage 'WixToolset.UI.wixext' $wixVersion) '
 
 if (-not $SkipPackage) {
     $arguments = @{ BuildDirectory = $BuildDirectory; OutDirectory = $OutDirectory }
-    if ($QtBin) { $arguments.QtBin = $QtBin }
     & (Join-Path $PSScriptRoot 'package.ps1') @arguments
 }
 $out = Join-Path $projectDir $OutDirectory
