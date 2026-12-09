@@ -2,7 +2,6 @@
 
 #include <QDir>
 #include <QFileInfo>
-#include <QLocale>
 #include <QSettings>
 
 namespace {
@@ -45,19 +44,16 @@ vyra::BackendKind Settings::engine()
 
 void Settings::setEngine(vyra::BackendKind kind) { QSettings().setValue(kEngine, int(kind)); }
 
+// English unless Korean was chosen ("auto", the Windows display language,
+// was the 0.3.0 default and now reads as English too).
 QString Settings::language()
 {
-    const QString code = QSettings().value(kLanguage, QStringLiteral("auto")).toString();
-    return code == QStringLiteral("en") || code == QStringLiteral("ko") ? code : QStringLiteral("auto");
+    return QSettings().value(kLanguage).toString() == QStringLiteral("ko") ? QStringLiteral("ko") : QStringLiteral("en");
 }
 
 void Settings::setLanguage(const QString &code) { QSettings().setValue(kLanguage, code); }
 
-bool Settings::koreanUi()
-{
-    const QString code = language();
-    return code == QStringLiteral("ko") || (code == QStringLiteral("auto") && QLocale().language() == QLocale::Korean);
-}
+bool Settings::koreanUi() { return language() == QStringLiteral("ko"); }
 
 QString Settings::archivePathFor(const QStringList &inputs, const QString &extension)
 {

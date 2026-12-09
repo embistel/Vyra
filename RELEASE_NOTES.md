@@ -4,10 +4,11 @@
 
 - **Shell-first redesign (no archive browser)**
   - Removed the archive browser, compress option dialog, drop view, and `Open with` file associations.
-  - One-click Windows Explorer context menu (`VyraLayout = 3`):
-    - Files & folders: **Compress to .7z** (Zstd default, or LZ4 in Settings) and **Compress to .zip (opens anywhere)** (Deflate, fastest level).
+  - One-click Windows Explorer context menu (`VyraLayout = 4`):
+    - Files & folders: **Compress to .7z** (Zstd default, or LZ4 in Settings) and **Compress to .zip** (Deflate, fastest level).
     - Archives (`.7z`, `.zip`, `.gz`, `.tgz`, `.lz4`): **Extract Here** (smart single-root / named-folder destination), **Extract to Folder**, and **Test Archive**.
   - Launching `Vyra.exe` with no arguments opens a compact **Settings** window (Explorer integration status/toggle for portable copies, `.7z` method, engine Auto/GPU/CPU, and UI language).
+  - English by default, for the app and its menus; Korean can be chosen in Settings (a portable copy's menu follows it, the installer's menu stays English).
   - Kept `--add-gz` / `--add-lz4` and `vyra-cli gz|lz4`, as well as legacy `--compress` / `--extract-dialog` aliases for smooth upgrades.
 
 - **Much faster extraction (up to ~6× faster on many-file `.7z` archives)**
@@ -33,7 +34,7 @@
 
 ## 주요 변경 사항 (한국어)
 
-- **탐색기 중심 재설계**: 압축 파일 브라우저·옵션 창·연결 프로그램 등록을 없애고, 우클릭 한 번으로 압축(`.7z` 기본 Zstd / `.zip`)·풀기(여기에 풀기 / 폴더로 풀기)·테스트만 수행하며 진행률 창만 띄웁니다. `Vyra.exe`를 인자 없이 실행하면 작은 설정 창이 열립니다.
+- **탐색기 중심 재설계**: 압축 파일 브라우저·옵션 창·연결 프로그램 등록을 없애고, 우클릭 한 번으로 압축(`.7z` 기본 Zstd / `.zip`)·풀기(여기에 풀기 / 폴더로 풀기)·테스트만 수행하며 진행률 창만 띄웁니다. `Vyra.exe`를 인자 없이 실행하면 작은 설정 창이 열립니다. 앱과 메뉴는 기본이 영어이고, 설정에서 한국어를 고를 수 있습니다(휴대용 사본의 메뉴는 따라 바뀌고, 설치 프로그램의 메뉴는 영어로 남습니다).
 - **압축 해제 대폭 가속**: 파일별 재열기 제거(열린 핸들로 시각·속성 기록), 깊이별 병렬 폴더 생성, 16 MiB 이하 소형 파일 8스레드 병렬 쓰기를 적용해 4,043개 파일(2.0 GiB) `.7z` 해제를 **21–29초 → 3.4–4.8초**로 단축했습니다.
 - **GPU 디코드 파이프라인 및 nvCOMP 6.1**: CUDA 초기화와 미리 읽기 중첩, 3슬롯 동시 디코드, 검사 시 GPU 내 CRC32 계산으로 대용량(45.8 GiB) `t` 검사에서 32코어 CPU 대비 **Zstd 2.21배 / LZ4 1.96배** 속도를 달성했습니다. (원본 4 GiB 이상 대형 LZ4/Zstd 블록에서 자동 선택)
 - **손상 파일에서 GPU 해제가 멈추던 문제 수정**: 일부 손상된 Zstd 데이터에서는 nvCOMP 해제 커널이 끝나지 않아, 이전에는 풀기·검사가 영원히 끝나지 않았습니다.

@@ -292,11 +292,6 @@ To change or remove it, use Windows Installed apps.</source>
         <translation>언어:</translation>
     </message>
     <message>
-        <location filename="../src/app/settingswindow.cpp" line="103"/>
-        <source>Automatic (Windows)</source>
-        <translation>자동 (Windows 설정)</translation>
-    </message>
-    <message>
         <location filename="../src/app/settingswindow.cpp" line="115"/>
         <source>Close</source>
         <translation>닫기</translation>

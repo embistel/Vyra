@@ -102,7 +102,6 @@ SettingsWindow::SettingsWindow(QWidget *parent) : QDialog(parent)
     auto *languageRow = new QHBoxLayout;
     languageRow->addWidget(new QLabel(tr("Language:"), this));
     m_language = new QComboBox(this);
-    m_language->addItem(tr("Automatic (Windows)"), QStringLiteral("auto"));
     m_language->addItem(QStringLiteral("English"), QStringLiteral("en"));
     m_language->addItem(QStringLiteral("한국어"), QStringLiteral("ko"));
     selectData(m_language, Settings::language());
@@ -182,7 +181,7 @@ void SettingsWindow::languageChanged()
 {
     const QString code = m_language->currentData().toString();
     Settings::setLanguage(code);
-    // This copy's menu follows the app language; an MSI menu follows Windows'.
+    // This copy's menu follows the app language; an MSI menu is in English.
     const QString exe = QCoreApplication::applicationFilePath();
     if (ShellIntegration::hasPortableMenu() &&
         ShellIntegration::registeredExecutable().compare(QDir::toNativeSeparators(exe), Qt::CaseInsensitive) == 0)

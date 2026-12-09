@@ -6,28 +6,19 @@
 2 ICON "archive.ico"
 
 // Explorer menu text for the installer's registration ("@Vyra.exe,-<id>").
-// Windows picks the table matching the user's display language and falls
-// back to English (a language-neutral table would always win, so English is
-// tagged en-US). Keep in sync with ShellIntegration::install. Explorer caches
-// these strings by id (MuiCache): give changed text a new id.
-LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+// English only, like the app's default: the installer's menu cannot follow
+// the language chosen in the settings window (a portable copy's menu does,
+// ShellIntegration::install). Language-neutral, so every Windows display
+// language gets it. Keep in sync with ShellIntegration::install. Explorer
+// caches these strings by id (MuiCache): give changed text a new id (201-213
+// were English or Korean by display language in 0.3.0).
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 STRINGTABLE
 BEGIN
-    201 "Compress to .7z"
-    202 "Compress to .zip (opens anywhere)"
-    210 "Vyra Extract"
-    211 "Extract Here"
-    212 "Extract to Folder"
-    213 "Test Archive"
-END
-
-LANGUAGE LANG_KOREAN, SUBLANG_KOREAN
-STRINGTABLE
-BEGIN
-    201 "7z로 압축"
-    202 "ZIP으로 압축 (어디서나 열림)"
-    210 "Vyra 압축 풀기"
-    211 "여기에 풀기"
-    212 "폴더를 만들어 풀기"
-    213 "압축 파일 테스트"
+    221 "Compress to .7z"
+    222 "Compress to .zip"
+    230 "Vyra Extract"
+    231 "Extract Here"
+    232 "Extract to Folder"
+    233 "Test Archive"
 END

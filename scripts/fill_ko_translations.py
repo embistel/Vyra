@@ -60,7 +60,6 @@ KO = {
     ".zip uses Deflate and opens anywhere. .7z with Zstd or LZ4 opens in NanaZip, 7-Zip-zstd, or the official 7-Zip with the lz4/zstd codec plugin.":
         ".zip은 Deflate를 쓰며 어디서나 열립니다. Zstd나 LZ4를 쓰는 .7z는 NanaZip, 7-Zip-zstd, 또는 lz4/zstd 코덱 플러그인을 넣은 공식 7-Zip에서 열립니다.",
     "Language:": "언어:",
-    "Automatic (Windows)": "자동 (Windows 설정)",
     "Close": "닫기",
     "Installed by the Vyra installer, but a per-user menu from a portable copy hides it.":
         "Vyra 설치 프로그램이 설치했지만, 휴대용 Vyra가 만든 사용자별 메뉴가 그것을 가리고 있습니다.",

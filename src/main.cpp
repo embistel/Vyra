@@ -9,8 +9,8 @@
 #include <QTranslator>
 
 namespace {
-// English is the source language. Korean is used when chosen in the settings
-// window, or by default on a Korean Windows ("auto").
+// English is the source language and the default. Korean is used when chosen
+// in the settings window.
 void installAppTranslator()
 {
     if (!Settings::koreanUi()) return;

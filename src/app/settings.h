@@ -19,7 +19,7 @@ void setSevenZipMethod(vyra::Method method);
 vyra::BackendKind engine();      // compression engine: Auto, GPU or CPU
 void setEngine(vyra::BackendKind kind);
 
-QString language();              // "auto" (Windows display language), "en" or "ko"
+QString language();              // "en" (the default) or "ko"
 void setLanguage(const QString &code);
 bool koreanUi();
 

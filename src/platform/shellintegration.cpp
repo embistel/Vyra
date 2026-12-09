@@ -14,11 +14,11 @@ const QString kProgId = QStringLiteral("Vyra.Archive");
 // isOutdated() lets existing installs pick the change up.
 const QString kLayoutValue = QStringLiteral("VyraLayout");
 const QString kInstallerValue = QStringLiteral("VyraInstaller"); // "msi" on menus the MSI wrote
-constexpr int kLayout = 3; // 2: gz / tgz / lz4; 3: one-click verbs only, no "Open with"
+constexpr int kLayout = 4; // 2: gz / tgz / lz4; 3: one-click verbs only, no "Open with"; 4: shorter .zip verb
 const QStringList kArchiveExtensions = {QStringLiteral(".7z"), QStringLiteral(".zip"), QStringLiteral(".gz"),
                                         QStringLiteral(".tgz"), QStringLiteral(".lz4")};
 // First compress verb, whose command names the registered executable:
-// layout 3 and layouts 1-2.
+// layouts 3-4 and layouts 1-2.
 const QStringList kFirstVerbCommands = {QStringLiteral("*\\shell\\Vyra\\shell\\10add7z\\command"),
                                         QStringLiteral("*\\shell\\Vyra\\shell\\10compress\\command")};
 // Keys owned by Vyra (removed on install and uninstall), relative to
@@ -130,7 +130,7 @@ bool ShellIntegration::install(const QString &executable, bool korean, QString *
     // A multi-selection becomes one archive next to it (singleinstance.cpp).
     const QList<Verb> compressVerbs = {
         {QStringLiteral("10add7z"), t("Compress to .7z", "7z로 압축"), QStringLiteral("--add-7z \"%1\"")},
-        {QStringLiteral("20addzip"), t("Compress to .zip (opens anywhere)", "ZIP으로 압축 (어디서나 열림)"), QStringLiteral("--add-zip \"%1\"")},
+        {QStringLiteral("20addzip"), t("Compress to .zip", "ZIP으로 압축"), QStringLiteral("--add-zip \"%1\"")},
     };
     const QList<Verb> extractVerbs = {
         {QStringLiteral("10here"), t("Extract Here", "여기에 풀기"), QStringLiteral("--extract-here \"%1\"")},

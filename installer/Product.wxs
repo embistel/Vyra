@@ -77,25 +77,25 @@
         <RegistryValue Root="HKMU" Key="Software\Classes\$(base)" Name="MUIVerb" Value="Vyra" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\$(base)" Name="Icon" Value="&quot;[INSTALLFOLDER]Vyra.exe&quot;,0" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\$(base)" Name="SubCommands" Value="" Type="string" />
-        <RegistryValue Root="HKMU" Key="Software\Classes\$(base)\shell\10add7z" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-201" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\$(base)\shell\10add7z" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-221" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\$(base)\shell\10add7z\command" Value="&quot;[INSTALLFOLDER]Vyra.exe&quot; --add-7z &quot;%1&quot;" Type="string" />
-        <RegistryValue Root="HKMU" Key="Software\Classes\$(base)\shell\20addzip" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-202" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\$(base)\shell\20addzip" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-222" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\$(base)\shell\20addzip\command" Value="&quot;[INSTALLFOLDER]Vyra.exe&quot; --add-zip &quot;%1&quot;" Type="string" />
         <?endforeach?>
         <!-- Menu version and owner, read by ShellIntegration. -->
-        <RegistryValue Root="HKMU" Key="Software\Classes\*\shell\Vyra" Name="VyraLayout" Value="3" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\*\shell\Vyra" Name="VyraLayout" Value="4" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\*\shell\Vyra" Name="VyraInstaller" Value="msi" Type="string" KeyPath="yes" />
 
         <!-- Archives: the "Vyra Extract" cascade. No "Open with" entry: Vyra has no archive viewer. -->
         <?foreach ext in .7z;.zip;.gz;.tgz;.lz4 ?>
-        <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-210" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-230" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract" Name="Icon" Value="&quot;[INSTALLFOLDER]Vyra.exe&quot;,1" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract" Name="SubCommands" Value="" Type="string" />
-        <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract\shell\10here" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-211" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract\shell\10here" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-231" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract\shell\10here\command" Value="&quot;[INSTALLFOLDER]Vyra.exe&quot; --extract-here &quot;%1&quot;" Type="string" />
-        <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract\shell\20folder" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-212" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract\shell\20folder" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-232" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract\shell\20folder\command" Value="&quot;[INSTALLFOLDER]Vyra.exe&quot; --extract-folder &quot;%1&quot;" Type="string" />
-        <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract\shell\30test" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-213" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract\shell\30test" Name="MUIVerb" Value="@[INSTALLFOLDER]Vyra.exe,-233" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\SystemFileAssociations\$(ext)\shell\VyraExtract\shell\30test\command" Value="&quot;[INSTALLFOLDER]Vyra.exe&quot; --test &quot;%1&quot;" Type="string" />
         <?endforeach?>
       </Component>

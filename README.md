@@ -9,7 +9,7 @@
 ## Features
 
 - **One-click Explorer menu (no admin rights)**:
-  - Files and folders → *Vyra ▸ Compress to .7z / Compress to .zip (opens anywhere)*. The archive is written next to the selection and named after it (`<name>.7z`, or `<name> (2).7z` when that exists); a multi-selection becomes one archive named after its folder.
+  - Files and folders → *Vyra ▸ Compress to .7z / Compress to .zip*. The archive is written next to the selection and named after it (`<name>.7z`, or `<name> (2).7z` when that exists); a multi-selection becomes one archive named after its folder.
   - `.7z`, `.zip`, `.gz`, `.tgz`, `.lz4` → *Vyra Extract ▸ Extract Here / Extract to Folder / Test Archive*.
   - Nothing to fill in: `.7z` uses Zstd (or LZ4, chosen in the settings window) and `.zip` uses Deflate, both at the fastest level. Vyra only asks when extracted files already exist (replace all / keep existing / cancel), and reports errors.
   - A menu installed by an older version of the same `Vyra.exe` is updated the next time it runs.
@@ -101,7 +101,7 @@ Vyra's gzip is **43–49×** faster than 7-Zip's; 7-Zip's slower Deflate search 
   - Double-click installs Vyra for the current user without administrator rights, into `%LOCALAPPDATA%\Programs\Vyra`.
   - It adds the Start menu entry and the Explorer menus, and you remove it from *Settings ▸ Apps*.
   - To install for all users, run `msiexec /i Vyra-<version>-x64.msi ALLUSERS=1` from an administrator prompt. That installs into Program Files with menus for every user.
-  - The menu text follows each user's Windows display language: Korean, otherwise English.
+  - The installer's menu is in English. A portable copy's menu follows the language chosen in the settings window (English by default).
   - The MSI is not code-signed yet, so Windows SmartScreen warns before it runs.
 - **Portable, `Vyra-<version>-win64.zip`**: unzip it anywhere, run `Vyra.exe` and press **Add to the Explorer menu** (or run `Vyra.exe --install-shell`). The same window refreshes or removes the menu, for example after moving Vyra to another folder.
 - On Windows 11 the menus are under "Show more options".

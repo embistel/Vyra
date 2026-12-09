@@ -111,13 +111,13 @@ nvCOMP의 청크는 각각 완결된 raw Deflate 스트림입니다. ZIP 항목�
 
 ## 탐색기 통합
 
-`HKCU\Software\Classes` 아래 (메뉴 구성 3):
+`HKCU\Software\Classes` 아래 (메뉴 구성 4):
 
 - `*\shell\Vyra`, `Directory\shell\Vyra`: `MUIVerb`, `Icon`, `SubCommands=""` + `shell\10add7z|20addzip\command` (`--add-7z`, `--add-zip`)
 - `SystemFileAssociations\.7z|.zip|.gz|.tgz|.lz4\shell\VyraExtract`: `shell\10here|20folder|30test\command` (`--extract-here`, `--extract-folder`, `--test`)
 - "연결 프로그램" 등록은 없습니다. 구성 1–2가 쓰던 `OpenWithProgids\Vyra.Archive` 값, `Vyra.Archive`, `Applications\Vyra.exe`는 설치·제거 때 지웁니다(`kOwnedKeys`). 파일별 `.gz` / `.lz4` 압축은 메뉴에서 빠졌고 `--add-gz` / `--add-lz4`와 `vyra-cli gz|lz4`로 남았습니다.
 - 설치 프로그램은 같은 키를 HKMU에 씁니다(아래 "설치 프로그램" 참고). 아래 자동 갱신과 설정 창의 메뉴 버튼은 휴대용 사본이 쓴 사용자별 메뉴에만 적용됩니다.
-- `*\shell\Vyra`의 `VyraLayout` 값이 메뉴 구성의 버전입니다(현재 3). 실행한 exe가 등록된 exe(첫 압축 동사의 명령에서 읽음, `registeredExecutable()`)와 같고 값이 다르면(이전 버전 설치) 다시 설치합니다. 작업을 맡는 프로세스(설정 창, 또는 다중 선택 수집이 끝난 수집자)만 하므로, 다중 선택으로 프로세스가 여러 개 떠도 한 번만 씁니다. 다른 위치의 Vyra(예: 빌드 폴더)는 남의 통합을 바꾸지 않습니다. 동사·형식을 바꾸면 `kLayout`을 올리세요.
+- `*\shell\Vyra`의 `VyraLayout` 값이 메뉴 구성의 버전입니다(현재 4: 구성 3에서 .zip 메뉴 글자를 줄임). 실행한 exe가 등록된 exe(첫 압축 동사의 명령에서 읽음, `registeredExecutable()`)와 같고 값이 다르면(이전 버전 설치) 다시 설치합니다. 작업을 맡는 프로세스(설정 창, 또는 다중 선택 수집이 끝난 수집자)만 하므로, 다중 선택으로 프로세스가 여러 개 떠도 한 번만 씁니다. 다른 위치의 Vyra(예: 빌드 폴더)는 남의 통합을 바꾸지 않습니다. 동사·형식을 바꾸면 `kLayout`을 올리세요.
 
 정적 동사는 선택한 파일마다 프로세스를 하나씩 띄웁니다. `singleinstance.cpp`의 수집기가 첫 프로세스를 수집자로 정하고(QLockFile) 나머지 경로를 QLocalSocket으로 받은 뒤 600 ms 동안 새 요청이 없으면 하나의 작업으로 실행합니다.
 
@@ -142,10 +142,10 @@ nvCOMP의 청크는 각각 완결된 raw Deflate 스트림입니다. ZIP 항목�
   - 레지스트리 루트는 HKMU라서, 사용자용 설치는 HKCU에, 모든 사용자용 설치는 HKLM에 씁니다.
 - **같은 버전 다시 설치**: 다시 빌드해도 버전이 같으므로 `MajorUpgrade AllowSameVersionUpgrades="yes"`로 설치된 것을 교체합니다. 그래서 ICE61 경고는 예상된 것입니다.
 - **메뉴**:
-  - `ShellIntegration::install`과 같은 키와 명령을 쓰고, `VyraLayout=3`과 `VyraInstaller=msi`를 함께 씁니다.
-  - 글자는 간접 문자열 `@Vyra.exe,-<id>`이고, `resources/windows.rc`의 문자열 표(201–202 압축, 210 풀기 메뉴 이름, 211–213 풀기·테스트)를 Windows가 사용자 표시 언어로 고릅니다.
-  - 영어 표는 en-US로 둡니다. 언어 중립(neutral)으로 두면 한국어 Windows에서도 항상 영어가 선택되기 때문입니다.
-  - 탐색기는 이 문자열을 id별로 캐시(MuiCache)합니다. 글자를 바꿀 때는 id도 새로 정하세요. 그래서 구성 3은 0.2의 101–120 대신 201번대를 씁니다.
+  - `ShellIntegration::install`과 같은 키와 명령을 쓰고, `VyraLayout=4`와 `VyraInstaller=msi`를 함께 씁니다.
+  - 글자는 간접 문자열 `@Vyra.exe,-<id>`이고, `resources/windows.rc`의 문자열 표(221–222 압축, 230 풀기 메뉴 이름, 231–233 풀기·테스트)에서 옵니다.
+  - 표는 영어 하나이고 언어 중립(neutral)으로 둡니다. 앱의 기본 언어가 영어이고, 설치 프로그램의 메뉴는 설정 창에서 고른 언어를 따를 수 없기 때문입니다(휴대용 사본의 메뉴는 따릅니다). 0.3.0까지는 영어(en-US)와 한국어 표를 두고 Windows 표시 언어로 골랐습니다.
+  - 탐색기는 이 문자열을 id별로 캐시(MuiCache)합니다. 글자를 바꿀 때는 id도 새로 정하세요. 그래서 구성 3은 0.2의 101–120 대신 201번대를, 구성 4는 221번대를 씁니다.
 - **소유권**:
   - `VyraInstaller=msi`가 있거나 HKLM에 메뉴가 있으면 `ShellIntegration::isInstallerManaged()`가 참입니다.
   - 이때 앱은 메뉴를 쓰거나 지우지 않습니다. 설정 창의 메뉴 버튼, `--install-shell`/`--uninstall-shell`, 언어 변경 시 갱신, 자동 갱신 모두 해당됩니다.
@@ -178,7 +178,7 @@ python scripts/fill_ko_translations.py         # 사전으로 번역 채우기 (
 cmake --build build                            # app_ko.qm 생성
 ```
 
-언어 설정 `auto`(기본)는 Windows 표시 언어가 한국어면 한국어를 씁니다. Qt 기본 대화상자 버튼은 `qtbase_ko.qm`(패키지의 `translations\`)으로 번역됩니다.
+언어는 영어가 기본이고, 설정 창에서 한국어를 고를 수 있습니다. 0.3.0의 `auto`(Windows 표시 언어를 따름) 값은 영어로 읽습니다. Qt 기본 대화상자 버튼은 `qtbase_ko.qm`(패키지의 `translations\`)으로 번역됩니다.
 
 ## 호환성 원칙
 
