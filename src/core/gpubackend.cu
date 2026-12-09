@@ -77,6 +77,58 @@ std::atomic<int> g_allocations{0};
 // Set when a GPU kernel times out and cannot be cancelled cleanly; skips all
 // subsequent CUDA calls and process-exit CUDA teardown.
 std::atomic<bool> g_gpuHung{false};
+// Slots this thread holds (GpuBackend::Lease): such a thread must not wait
+// for the device to go idle, since its own batch keeps it busy.
+thread_local int t_leaseDepth = 0;
+
+// Memory let go of while batches may be in flight, freed once the device is
+// idle (GpuBackend::whenIdle). On WDDM cudaFree, cudaFreeHost and
+// cudaHostUnregister wait for the whole device: behind a kernel that never
+// ends (nvCOMP on some corrupt input) they never return, and while they wait
+// they hold a driver lock that every other CUDA call (even an async copy)
+// needs, so a timeout elsewhere could not get the process out any more.
+class DeferredFrees {
+public:
+    void addDevice(void *p, std::size_t bytes) { add(m_device, p, bytes); }
+    void addPinned(void *p, std::size_t bytes) { add(m_pinned, p, bytes); }
+    std::size_t bytes()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_bytes;
+    }
+    // Only with the device idle (or at teardown).
+    void freeAll()
+    {
+        std::vector<std::pair<void *, std::size_t>> device, pinned;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            device.swap(m_device);
+            pinned.swap(m_pinned);
+            m_bytes = 0;
+        }
+        for (auto &d : device) cudaFree(d.first);
+        for (auto &p : pinned) cudaFreeHost(p.first);
+    }
+    // A hung GPU: the memory goes with the process.
+    void forget()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_device.clear();
+        m_pinned.clear();
+        m_bytes = 0;
+    }
+
+private:
+    void add(std::vector<std::pair<void *, std::size_t>> &list, void *p, std::size_t bytes)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        list.emplace_back(p, bytes);
+        m_bytes += bytes;
+    }
+    std::mutex m_mutex;
+    std::vector<std::pair<void *, std::size_t>> m_device, m_pinned;
+    std::size_t m_bytes = 0;
+};
 
 template<class T> class DeviceArray {
 public:
@@ -87,20 +139,19 @@ public:
     T *get() const { return m_ptr; }
     std::size_t bytes() const { return m_capacity * sizeof(T); }
     void forget() { m_ptr = nullptr; m_capacity = 0; }
-    void release()
+    // `later` set: the old memory is freed once the device is idle (while
+    // batches may be in flight); null: now (the device is idle).
+    void release(DeferredFrees *later = nullptr)
     {
-        if (m_ptr) cudaFree(m_ptr);
-        m_ptr = nullptr;
-        m_capacity = 0;
+        drop(later);
     }
-    void reserve(std::size_t count)
+    void reserve(std::size_t count, DeferredFrees *later = nullptr)
     {
         if (count <= m_capacity) return;
         // Grow geometrically so a sequence of slightly larger batches does
         // not reallocate every time.
         const std::size_t want = std::max(count, m_capacity + m_capacity / 2);
-        if (m_ptr) cudaFree(m_ptr);
-        m_ptr = nullptr;
+        drop(later);
         m_capacity = 0;
         ++g_allocations;
         check(cudaMalloc(reinterpret_cast<void **>(&m_ptr), std::max<std::size_t>(want, 1) * sizeof(T)), "cudaMalloc");
@@ -108,6 +159,15 @@ public:
     }
 
 private:
+    void drop(DeferredFrees *later)
+    {
+        if (m_ptr) {
+            if (later) later->addDevice(m_ptr, bytes());
+            else cudaFree(m_ptr);
+        }
+        m_ptr = nullptr;
+        m_capacity = 0;
+    }
     T *m_ptr = nullptr;
     std::size_t m_capacity = 0;
 };
@@ -690,11 +750,15 @@ public:
     ~PinnedBlock() { if (m_ptr) cudaFreeHost(m_ptr); }
     void forget() { m_ptr = nullptr; m_capacity = 0; }
     std::uint8_t *get() const { return m_ptr; }
-    void reserve(std::size_t bytes)
+    // `later`: as DeviceArray::reserve.
+    void reserve(std::size_t bytes, DeferredFrees *later = nullptr)
     {
         if (bytes <= m_capacity) return;
         const std::size_t want = std::max(bytes, m_capacity + m_capacity / 2);
-        if (m_ptr) cudaFreeHost(m_ptr);
+        if (m_ptr) {
+            if (later) later->addPinned(m_ptr, m_capacity);
+            else cudaFreeHost(m_ptr);
+        }
         m_ptr = nullptr;
         m_capacity = 0;
         ++g_allocations;
@@ -770,6 +834,7 @@ public:
             m_free.push_back(slot.get());
             m_slots.push_back(std::move(slot));
         }
+        for (cudaEvent_t &e : m_idleEvents) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreate");
         m_profile = std::getenv("VYRA_PROFILE") != nullptr;
         m_timeline = m_profile && std::string(std::getenv("VYRA_PROFILE")) == "2";
 #ifdef _WIN32
@@ -791,6 +856,7 @@ public:
                 slot->hostUp.forget();
                 slot->hostDown.forget();
             }
+            m_deferred.forget();
             return;
         }
         cudaSetDevice(m_device);
@@ -804,6 +870,9 @@ public:
         }
         m_slots.clear();
         for (auto &block : m_pinnedCache) cudaFreeHost(block.first);
+        m_deferred.freeAll();
+        for (cudaEvent_t e : m_idleEvents)
+            if (e) cudaEventDestroy(e);
         for (cudaStream_t s : {m_upload, m_compute, m_download})
             if (s) cudaStreamDestroy(s);
     }
@@ -858,20 +927,21 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_pinnedMutex);
             auto it = m_pinned.find(p);
-            if (it != m_pinned.end()) {
-                const std::size_t bytes = it->second;
-                m_pinned.erase(it);
-                if (m_hung.load(std::memory_order_acquire)) return; // cudaFreeHost blocks while a kernel is hung
-                if (m_cachedBytes + bytes <= m_cacheLimit) {
-                    m_pinnedCache.emplace_back(p, bytes);
-                    m_cachedBytes += bytes;
-                } else {
-                    cudaFreeHost(p);
-                }
+            if (it == m_pinned.end()) {
+                Backend::freeHost(p);
                 return;
             }
+            const std::size_t bytes = it->second;
+            m_pinned.erase(it);
+            if (m_hung.load(std::memory_order_acquire)) return; // cudaFreeHost blocks while a kernel is hung
+            if (m_cachedBytes + bytes <= m_cacheLimit) {
+                m_pinnedCache.emplace_back(p, bytes);
+                m_cachedBytes += bytes;
+                return;
+            }
+            m_deferred.addPinned(p, bytes); // batches may be in flight (DeferredFrees)
         }
-        Backend::freeHost(p);
+        trimDeferred();
     }
 
     bool registerHost(void *p, std::size_t bytes) override
@@ -893,8 +963,17 @@ public:
             if (!m_registered.erase(p)) return;
         }
         if (m_hung.load(std::memory_order_acquire)) return; // cudaHostUnregister blocks while a kernel is hung
-        useDevice(m_device);
-        cudaHostUnregister(p);
+        if (t_leaseDepth > 0) {
+            // Within this thread's own batch the device cannot go idle: the
+            // old way (not reached by Vyra's callers).
+            if (m_profile) std::fprintf(stderr, "[gpu] host memory unregistered within a batch\n");
+            useDevice(m_device);
+            cudaHostUnregister(p);
+            return;
+        }
+        // Waits for the batches in flight (DeferredFrees); skipped once the
+        // GPU is hung (the caller frees the pages, the process goes soon).
+        whenIdle([&] { cudaHostUnregister(p); });
     }
 
     // Reserves every slot's buffers for the worst case of a job so nothing is
@@ -932,7 +1011,8 @@ public:
             std::fprintf(stderr, "[gpu] %d calls, %zu slots: submit %.2fs (slot wait %.2fs, nvcomp call %.2fs) wait-compute %.2fs download %.2fs (thread time)\n",
                          m_profileCalls.load(), m_slots.size(), m_profileUs[0] / 1e6, m_profileUs[4] / 1e6, m_profileUs[3] / 1e6,
                          m_profileUs[1] / 1e6, m_profileUs[2] / 1e6);
-        std::fprintf(stderr, "[gpu] allocations after the first batch: %d\n", g_allocations.load() - m_allocationsAfterFirst);
+        std::fprintf(stderr, "[gpu] allocations after the first batch: %d, memory waiting to be freed: %zu MiB\n",
+                     g_allocations.load() - m_allocationsAfterFirst, m_deferred.bytes() >> 20);
         m_profileCalls = 0;
         for (auto &u : m_profileUs) u = 0;
     }
@@ -1048,7 +1128,8 @@ private:
     };
 
     // Borrows a free slot. If work for it may still be queued when the lease
-    // ends early (an exception), waits for the device before handing it back.
+    // ends early (an exception), waits for that work before handing it back.
+    // No new lease starts while whenIdle() waits for the device.
     class Lease {
     public:
         // Any free slot, or (wanted != nullptr) that particular one.
@@ -1059,15 +1140,23 @@ private:
                 if (wanted) return std::find(owner.m_free.begin(), owner.m_free.end(), wanted);
                 return std::find_if(owner.m_free.begin(), owner.m_free.end(), [&](Slot *x) { return x->index < owner.m_activeSlots; });
             };
-            owner.m_slotFreed.wait(lock, [&] { return owner.m_hung.load(std::memory_order_acquire) || pick() != owner.m_free.end(); });
+            owner.m_slotFreed.wait(lock, [&] {
+                return owner.m_hung.load(std::memory_order_acquire) || (owner.m_draining == 0 && pick() != owner.m_free.end());
+            });
             if (owner.m_hung.load(std::memory_order_acquire)) throw BackendLost("GPU backend disabled after timeout");
             auto it = pick();
             slot = *it;
             owner.m_free.erase(it);
+            ++t_leaseDepth;
         }
         ~Lease()
         {
-            if (busy && !m_owner.m_hung.load(std::memory_order_acquire)) cudaDeviceSynchronize();
+            // Not cudaDeviceSynchronize: behind a hung kernel it never returns.
+            if (busy && !m_owner.m_hung.load(std::memory_order_acquire)) {
+                cudaEvent_t marks[3] = {slot->uploaded, slot->computed, slot->downloaded};
+                m_owner.waitStreams(marks, decodeTimeout());
+            }
+            --t_leaseDepth;
             std::lock_guard<std::mutex> lock(m_owner.m_slotMutex);
             m_owner.m_free.push_back(slot);
             m_owner.m_slotFreed.notify_all();
@@ -1094,6 +1183,71 @@ private:
             slot->waiter.cv.notify_all();
         }
         if (first && m_profile) std::fprintf(stderr, "[gpu] decompression timed out; falling back to CPU\n");
+    }
+
+    // Waits, without a blocking CUDA call, until everything queued so far on
+    // the three streams has run (`marks`: one event per stream, recorded
+    // here). True when it has; false when the GPU is hung, or hangs at
+    // `timeout` (then marked hung: nothing queued takes that long).
+    bool waitStreams(cudaEvent_t (&marks)[3], std::chrono::milliseconds timeout)
+    {
+        const cudaStream_t streams[3] = {m_upload, m_compute, m_download};
+        for (int k = 0; k < 3; ++k)
+            if (cudaEventRecord(marks[k], streams[k]) != cudaSuccess) cudaGetLastError();
+        const auto start = std::chrono::steady_clock::now();
+        for (int spin = 0;; ++spin) {
+            if (m_hung.load(std::memory_order_acquire)) return false;
+            bool done = true;
+            for (cudaEvent_t e : marks) {
+                const cudaError_t rc = cudaEventQuery(e);
+                if (rc == cudaErrorNotReady) done = false;
+                else if (rc != cudaSuccess) cudaGetLastError(); // a failed batch: nothing more to wait for
+            }
+            if (done) return true;
+            if (std::chrono::steady_clock::now() - start >= timeout) {
+                markHung();
+                return false;
+            }
+            if (spin < 64) std::this_thread::yield();
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    // Runs `fn` with no batch in flight and none starting (new leases wait):
+    // only then can memory be freed or unregistered without the risk of a
+    // call that never returns (DeferredFrees). Memory deferred so far is
+    // freed first. Gives up (false, `fn` not run) once the GPU is hung.
+    // Never from a thread holding a lease (it would wait for itself).
+    template<class Fn> bool whenIdle(Fn &&fn)
+    {
+        std::unique_lock<std::mutex> lock(m_slotMutex);
+        ++m_draining;
+        struct Undrain {
+            GpuBackend &owner;
+            ~Undrain()
+            {
+                --owner.m_draining;
+                owner.m_slotFreed.notify_all();
+            }
+        } undrain{*this};
+        // Leases end once their batch is done (or bounded in ~Lease, or the
+        // GPU is marked hung), so this wait ends.
+        m_slotFreed.wait(lock, [&] { return m_hung.load(std::memory_order_acquire) || m_free.size() == m_slots.size(); });
+        if (m_hung.load(std::memory_order_acquire)) return false;
+        useDevice(m_device);
+        if (!waitStreams(m_idleEvents, decodeTimeout())) return false;
+        m_deferred.freeAll();
+        fn();
+        return true;
+    }
+
+    // Deferred memory past a bound is freed now, waiting for the batches in
+    // flight. Not from within a lease (memory let go of there just waits).
+    void trimDeferred()
+    {
+        if (t_leaseDepth > 0 || m_hung.load(std::memory_order_acquire)) return;
+        if (m_deferred.bytes() < (std::size_t(512) << 20)) return;
+        whenIdle([] {});
     }
 
     static std::chrono::milliseconds decodeTimeout()
@@ -1136,11 +1290,12 @@ private:
                           const CompressExtras &extras, ChunkOutput &output)
     {
         switch (method) {
-        case Method::Deflate: return compressWith<DeflateCodec>(level, input, chunks, mode, extras, output);
-        case Method::LZ4: return compressWith<Lz4Codec>(level, input, chunks, mode, extras, output);
-        case Method::Zstd: return compressWith<ZstdCodec>(level, input, chunks, mode, extras, output);
+        case Method::Deflate: compressWith<DeflateCodec>(level, input, chunks, mode, extras, output); break;
+        case Method::LZ4: compressWith<Lz4Codec>(level, input, chunks, mode, extras, output); break;
+        case Method::Zstd: compressWith<ZstdCodec>(level, input, chunks, mode, extras, output); break;
         default: throw Error(std::string("GPU backend cannot compress ") + methodName(method));
         }
+        trimDeferred(); // the batch's lease has ended
     }
 
     // Copies the input to the slot's device buffer on `stream`: one transfer
@@ -1167,7 +1322,7 @@ private:
             if (deviceOffsets[i] % alignment) aligned = false;
         }
         if (aligned && hi - lo <= 2 * total + (1u << 20)) {
-            s.input.reserve(hi - lo);
+            s.input.reserve(hi - lo, &m_deferred);
             check(cudaMemcpyAsync(s.input.get(), input + lo, hi - lo, cudaMemcpyHostToDevice, stream), "upload");
             if (hostBase) *hostBase = lo;
             if (hostLength) *hostLength = hi - lo;
@@ -1181,7 +1336,7 @@ private:
         if (s.staging.size() < packed) s.staging.reset(*this, packed + packed / 4);
         for (std::size_t i = 0; i < n; ++i)
             std::memcpy(s.staging.data() + deviceOffsets[i], input + chunks[i].offset, chunks[i].size);
-        s.input.reserve(packed);
+        s.input.reserve(packed, &m_deferred);
         check(cudaMemcpyAsync(s.input.get(), s.staging.data(), packed, cudaMemcpyHostToDevice, stream), "upload");
         if (hostBase) *hostBase = SIZE_MAX;
         return s.input.get();
@@ -1255,35 +1410,38 @@ private:
         // hold counts as available: it is reused or replaced).
         const std::size_t perSlot = batchSize + 2 * (n * stride + n * 16 + 64) + plan.tempBytes + meta;
         std::size_t freeBytes = 0, totalBytes = 0;
-        check(cudaMemGetInfo(&freeBytes, &totalBytes), "cudaMemGetInfo");
-        std::size_t available = freeBytes;
-        for (auto &slot : m_slots)
-            available += slot->input.bytes() + slot->output.bytes() + slot->packed.bytes() + slot->temp.bytes() + slot->meta.bytes();
-        const std::size_t margin = (std::size_t(256) << 20) + totalBytes / 20;
-        const std::size_t fit = available > margin ? (available - margin) / perSlot : 0;
-        if (fit == 0)
-            throw Error("not enough GPU memory for this job (" + std::to_string(perSlot >> 20) + " MiB needed, " +
-                        std::to_string(available >> 20) + " MiB available)");
-        // Batches in flight hide the WDDM submission/completion latency
-        // (several ms per round trip), which matters more for small batches.
-        const int wanted = batchSize <= (std::size_t(128) << 20) ? 4 : 3;
-        m_activeSlots = int(std::min<std::size_t>(fit, std::size_t(std::min(wanted, kMaxSlots))));
-        // One slot at a time, so batches of another job keep running.
-        for (auto &owned : m_slots) {
-            Lease lease(*this, owned.get());
-            Slot *slot = lease.slot;
-            if (slot->index >= m_activeSlots) {
-                for (auto *a : {&slot->input, &slot->output, &slot->packed, &slot->temp, &slot->meta}) a->release();
-                continue;
+        // With the device idle: freeing a slot's old buffers must not wait
+        // behind batches of another job (DeferredFrees), which pause meanwhile.
+        const bool idle = whenIdle([&] {
+            check(cudaMemGetInfo(&freeBytes, &totalBytes), "cudaMemGetInfo");
+            std::size_t available = freeBytes;
+            for (auto &slot : m_slots)
+                available += slot->input.bytes() + slot->output.bytes() + slot->packed.bytes() + slot->temp.bytes() + slot->meta.bytes();
+            const std::size_t margin = (std::size_t(256) << 20) + totalBytes / 20;
+            const std::size_t fit = available > margin ? (available - margin) / perSlot : 0;
+            if (fit == 0)
+                throw Error("not enough GPU memory for this job (" + std::to_string(perSlot >> 20) + " MiB needed, " +
+                            std::to_string(available >> 20) + " MiB available)");
+            // Batches in flight hide the WDDM submission/completion latency
+            // (several ms per round trip), which matters more for small batches.
+            const int wanted = batchSize <= (std::size_t(128) << 20) ? 4 : 3;
+            m_activeSlots = int(std::min<std::size_t>(fit, std::size_t(std::min(wanted, kMaxSlots))));
+            for (auto &owned : m_slots) {
+                Slot *slot = owned.get();
+                if (slot->index >= m_activeSlots) {
+                    for (auto *a : {&slot->input, &slot->output, &slot->packed, &slot->temp, &slot->meta}) a->release();
+                    continue;
+                }
+                slot->input.reserve(batchSize);
+                slot->output.reserve(n * stride);
+                slot->packed.reserve(n * stride + n * 16 + 64);
+                slot->temp.reserve(plan.tempBytes);
+                slot->meta.reserve(meta);
+                slot->hostUp.reserve(meta);
+                slot->hostDown.reserve(meta);
             }
-            slot->input.reserve(batchSize);
-            slot->output.reserve(n * stride);
-            slot->packed.reserve(n * stride + n * 16 + 64);
-            slot->temp.reserve(plan.tempBytes);
-            slot->meta.reserve(meta);
-            slot->hostUp.reserve(meta);
-            slot->hostDown.reserve(meta);
-        }
+        });
+        if (!idle) throw BackendLost("GPU backend disabled after timeout");
         if (m_profile)
             std::fprintf(stderr, "[gpu] prepare: %d slots of %zu MiB (temp %zu MiB), device free %zu / %zu MiB\n", m_activeSlots.load(),
                          perSlot >> 20, plan.tempBytes >> 20, freeBytes >> 20, totalBytes >> 20);
@@ -1321,9 +1479,9 @@ private:
         Lease lease(*this);
         Slot &s = *lease.slot;
         const auto tLeased = std::chrono::steady_clock::now();
-        s.output.reserve(n * stride);
-        s.packed.reserve(n * stride + n * 16 + 64); // framing adds at most 15 bytes per chunk
-        s.temp.reserve(plan.tempBytes);
+        s.output.reserve(n * stride, &m_deferred);
+        s.packed.reserve(n * stride + n * 16 + 64, &m_deferred); // framing adds at most 15 bytes per chunk
+        s.temp.reserve(plan.tempBytes, &m_deferred);
 
         // CRC ranges are computed on the device input (only possible when it
         // is a plain copy of the host range).
@@ -1343,9 +1501,9 @@ private:
         const std::size_t oResult = m.add(sizeof(PackResult)), oOffsets = m.add((n + 1) * sizeof(std::size_t)),
                           oCrcs = m.add(r * sizeof(std::uint32_t));
         const std::size_t downloadBytes = m.size - oResult;
-        s.meta.reserve(m.size);
-        s.hostUp.reserve(uploadBytes);
-        s.hostDown.reserve(downloadBytes);
+        s.meta.reserve(m.size, &m_deferred);
+        s.hostUp.reserve(uploadBytes, &m_deferred);
+        s.hostDown.reserve(downloadBytes, &m_deferred);
         std::uint8_t *dm = s.meta.get(), *hu = s.hostUp.get();
         auto dp = [&](std::size_t o) { return dm + o; };
 
@@ -1540,16 +1698,19 @@ private:
         const DecodePlan plan = decodePlanFor<Codec>(n, kChunk, batchBytes);
         const DecodeMeta meta(n, P);
         const std::size_t outAlign = std::max<std::size_t>(plan.align.output, 1);
-        for (int k = 0; k < m_activeSlots; ++k) {
-            Lease lease(*this, m_slots[std::size_t(k)].get());
-            Slot &s = *lease.slot;
-            s.output.reserve(alignUp(batchBytes, outAlign) + n * outAlign);
-            s.temp.reserve(plan.tempBytes);
-            s.input.reserve(batchBytes + (std::size_t(1) << 20));
-            s.meta.reserve(meta.total);
-            s.hostUp.reserve(meta.upload);
-            s.hostDown.reserve(meta.download);
-        }
+        // With the device idle, as in prepareWith.
+        const bool idle = whenIdle([&] {
+            for (int k = 0; k < m_activeSlots; ++k) {
+                Slot &s = *m_slots[std::size_t(k)];
+                s.output.reserve(alignUp(batchBytes, outAlign) + n * outAlign);
+                s.temp.reserve(plan.tempBytes);
+                s.input.reserve(batchBytes + (std::size_t(1) << 20));
+                s.meta.reserve(meta.total);
+                s.hostUp.reserve(meta.upload);
+                s.hostDown.reserve(meta.download);
+            }
+        });
+        if (!idle) throw BackendLost("GPU backend disabled after timeout");
         const auto t1 = std::chrono::steady_clock::now();
         // One tiny valid chunk (8 stored bytes) runs the codec's kernels once.
         static const std::uint8_t kZstd[] = {0x28, 0xB5, 0x2F, 0xFD, 0x20, 8, 0x41, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
@@ -1604,12 +1765,15 @@ private:
                             const std::vector<Span> &outputs, std::vector<std::size_t> &actualSizes, const DecompressExtras *extras)
     {
         ensureAlive();
+        bool checked = false;
         switch (method) {
-        case Method::Deflate: return decompressWith<DeflateCodec>(input, chunks, output, outputs, actualSizes, extras);
-        case Method::LZ4: return decompressWith<Lz4Codec>(input, chunks, output, outputs, actualSizes, extras);
-        case Method::Zstd: return decompressWith<ZstdCodec>(input, chunks, output, outputs, actualSizes, extras);
+        case Method::Deflate: checked = decompressWith<DeflateCodec>(input, chunks, output, outputs, actualSizes, extras); break;
+        case Method::LZ4: checked = decompressWith<Lz4Codec>(input, chunks, output, outputs, actualSizes, extras); break;
+        case Method::Zstd: checked = decompressWith<ZstdCodec>(input, chunks, output, outputs, actualSizes, extras); break;
         default: throw Error(std::string("GPU backend cannot decompress ") + methodName(method));
         }
+        trimDeferred(); // the batch's lease has ended
+        return checked;
     }
 
     // Upload (copy engine 1) -> decode and piece CRCs (compute) -> download
@@ -1653,16 +1817,16 @@ private:
             slot[i] = slotTotal;
             slotTotal = alignUp(slotTotal + outputs[i].size, outAlign);
         }
-        s.output.reserve(slotTotal);
-        s.temp.reserve(plan.tempBytes);
+        s.output.reserve(slotTotal, &m_deferred);
+        s.temp.reserve(plan.tempBytes, &m_deferred);
         const DecodeMeta meta(n, P);
         const std::size_t oInPtrs = meta.inPtrs, oOutPtrs = meta.outPtrs, oInSizes = meta.inSizes, oCaps = meta.caps,
                           oPieces = meta.pieces, oPiecePtrs = meta.piecePtrs, oPieceSizes = meta.pieceSizes, oActual = meta.actual,
                           oStatus = meta.status, oCrcs = meta.crcs;
         const std::size_t uploadBytes = meta.upload, downloadBytes = meta.download;
-        s.meta.reserve(meta.total);
-        s.hostUp.reserve(uploadBytes);
-        s.hostDown.reserve(downloadBytes);
+        s.meta.reserve(meta.total, &m_deferred);
+        s.hostUp.reserve(uploadBytes, &m_deferred);
+        s.hostDown.reserve(downloadBytes, &m_deferred);
         std::uint8_t *dm = s.meta.get(), *hu = s.hostUp.get(), *hd = s.hostDown.get();
         auto dp = [&](std::size_t o) { return dm + o; };
         {
@@ -1784,6 +1948,9 @@ private:
     static constexpr int kMaxSlots = 8;
     std::atomic<int> m_activeSlots{3};
     std::atomic<bool> m_hung{false};
+    int m_draining = 0;                  // whenIdle() calls waiting (m_slotMutex): no new leases
+    cudaEvent_t m_idleEvents[3] = {};    // whenIdle()'s stream marks (m_slotMutex)
+    DeferredFrees m_deferred;
     std::atomic<int> m_profileCalls{0};
     std::atomic<std::int64_t> m_profileUs[5] = {};
 };
